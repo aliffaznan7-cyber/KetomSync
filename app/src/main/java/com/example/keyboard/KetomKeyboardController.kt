@@ -1,10 +1,17 @@
 package com.example.keyboard
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import com.example.data.local.ClipboardEntity
 import com.example.data.local.KetomSettings
 import com.example.data.local.SnippetEntity
 import com.example.data.model.ClipboardCategory
+import com.example.data.model.DEFAULT_KEYBOARD_HEIGHT_SCALE
 import com.example.data.model.DeviceType
+import com.example.data.model.KeyboardThemeConfig
+import com.example.data.model.UndoAutoClearPolicy
+import com.example.data.model.clampKeyCornerRadiusDp
+import com.example.data.model.clampKeyboardHeightScale
 import com.example.data.util.ClipboardCategorizer
 import com.example.data.util.HapticFeedbackHelper
 import kotlinx.coroutines.CoroutineDispatcher
@@ -18,8 +25,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.text.BreakIterator
 import kotlin.math.roundToLong
 
@@ -32,20 +39,28 @@ enum class ShiftMode {
 enum class KeyboardLayer {
     ALPHA,
     SYMBOLS_1,
-    SYMBOLS_2
+    SYMBOLS_2,
+    EMOJI
 }
 
+@Immutable
 data class KeyboardUiState(
     val shiftMode: ShiftMode = ShiftMode.SHIFT_ONCE,
     val layer: KeyboardLayer = KeyboardLayer.ALPHA,
     val undoBufferCount: Int = 0,
     val lastDeletedPreview: String? = null,
     val isWordDeleteHighlight: Boolean = false,
-    val swipeSelectedWordCount: Int = 0,
+    val swipeSelectedCharCount: Int = 0,
     val isSpacebarCursorActive: Boolean = false,
-    val cursorDeltaIndicator: Int = 0
+    val cursorDeltaIndicator: Int = 0,
+    val currentWordPrefix: String = "",
+    val removedPredictionNotice: String? = null,
+    val undoEnabled: Boolean = true,
+    val undoAutoClearPolicy: UndoAutoClearPolicy = UndoAutoClearPolicy.FIVE_MINUTES,
+    val isGliding: Boolean = false
 )
 
+@Immutable
 data class ClipChipUiModel(
     val entity: ClipboardEntity,
     val previewText: String,
@@ -53,11 +68,13 @@ data class ClipChipUiModel(
     val isTabletSource: Boolean
 )
 
+@Immutable
 data class IndexedSnippetUiModel(
     val snippet: SnippetEntity,
     val variables: List<String>
 )
 
+@Immutable
 data class HapticConfig(
     val enabled: Boolean = true,
     val intensity: Float = 0.7f,
@@ -66,10 +83,12 @@ data class HapticConfig(
 
 /**
  * Low-latency stateful controller implementing KetomSync's Gboard-grade input,
- * zero-IPC preceding text caching, accelerated backspace, undo, spacebar cursor drag,
+ * zero-IPC preceding text caching, on-device word prediction & adaptive learning,
+ * emoji mode switching + recent tracking, accelerated backspace, undo, spacebar cursor drag,
  * auto-capitalization, customizable haptic intensity, and background off-main-thread
  * snippet/clipboard indexing.
  */
+@Stable
 class KetomKeyboardController(
     private val bridge: InputConnectionBridge,
     private val scope: CoroutineScope,
@@ -77,13 +96,99 @@ class KetomKeyboardController(
     private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val hapticHelper: HapticFeedbackHelper? = null,
-    initialHapticConfig: HapticConfig = HapticConfig()
+    initialHapticConfig: HapticConfig = HapticConfig(),
+    val predictionEngine: PredictionEngine = PredictionEngine(computeDispatcher = computeDispatcher),
+    val recentEmojiStore: RecentEmojiStore = RecentEmojiStore(ioDispatcher = ioDispatcher),
+    val otpSessionStore: OtpSessionStore = ProcessOtpBus.shared,
+    val glideTypingEngine: GlideTypingEngine = GlideTypingEngine(
+        dictionary = predictionEngine.dictionary,
+        computeDispatcher = computeDispatcher
+    ),
+    initialUndoEnabled: Boolean = true,
+    initialPhoneHeightScale: Float = DEFAULT_KEYBOARD_HEIGHT_SCALE,
+    initialTabletHeightScale: Float = DEFAULT_KEYBOARD_HEIGHT_SCALE,
+    initialThemeConfig: KeyboardThemeConfig = KeyboardThemeConfig(),
+    initialKeyTouchAnimationsEnabled: Boolean = true,
+    private val clockMillis: () -> Long = { System.currentTimeMillis() },
+    private val clipChipTtlMs: Long = DEFAULT_CLIP_CHIP_TTL_MS
 ) {
-    private val _state = MutableStateFlow(KeyboardUiState())
+    private val _state = MutableStateFlow(KeyboardUiState(undoEnabled = initialUndoEnabled))
     val state: StateFlow<KeyboardUiState> = _state.asStateFlow()
+
+    // Focused, low-churn slices so unrelated typing/backspace ticks never recompose the entire keyboard
+    private val _layerFlow = MutableStateFlow(KeyboardLayer.ALPHA)
+    val layerFlow: StateFlow<KeyboardLayer> = _layerFlow.asStateFlow()
+
+    private val _shiftModeFlow = MutableStateFlow(ShiftMode.SHIFT_ONCE)
+    val shiftModeFlow: StateFlow<ShiftMode> = _shiftModeFlow.asStateFlow()
+
+    private val _undoBufferCountFlow = MutableStateFlow(0)
+    val undoBufferCountFlow: StateFlow<Int> = _undoBufferCountFlow.asStateFlow()
+
+    private val _lastDeletedPreviewFlow = MutableStateFlow<String?>(null)
+    val lastDeletedPreviewFlow: StateFlow<String?> = _lastDeletedPreviewFlow.asStateFlow()
+
+    private val _isWordDeleteHighlightFlow = MutableStateFlow(false)
+    val isWordDeleteHighlightFlow: StateFlow<Boolean> = _isWordDeleteHighlightFlow.asStateFlow()
+
+    private val _swipeSelectedCharCountFlow = MutableStateFlow(0)
+    val swipeSelectedCharCountFlow: StateFlow<Int> = _swipeSelectedCharCountFlow.asStateFlow()
+
+    private val _isBackspaceHighlightedFlow = MutableStateFlow(false)
+    val isBackspaceHighlightedFlow: StateFlow<Boolean> = _isBackspaceHighlightedFlow.asStateFlow()
+
+    private val _isSpacebarCursorActiveFlow = MutableStateFlow(false)
+    val isSpacebarCursorActiveFlow: StateFlow<Boolean> = _isSpacebarCursorActiveFlow.asStateFlow()
+
+    private val _cursorDeltaIndicatorFlow = MutableStateFlow(0)
+    val cursorDeltaIndicatorFlow: StateFlow<Int> = _cursorDeltaIndicatorFlow.asStateFlow()
+
+    private val _removedPredictionNoticeFlow = MutableStateFlow<String?>(null)
+    val removedPredictionNoticeFlow: StateFlow<String?> = _removedPredictionNoticeFlow.asStateFlow()
+
+    private val _isGlidingFlow = MutableStateFlow(false)
+    val isGlidingFlow: StateFlow<Boolean> = _isGlidingFlow.asStateFlow()
+
+    private val _isBackspaceRepeatingFlow = MutableStateFlow(false)
+    val isBackspaceRepeatingFlow: StateFlow<Boolean> = _isBackspaceRepeatingFlow.asStateFlow()
 
     private val _hapticConfig = MutableStateFlow(initialHapticConfig)
     val hapticConfig: StateFlow<HapticConfig> = _hapticConfig.asStateFlow()
+
+    private val _undoEnabledFlow = MutableStateFlow(initialUndoEnabled)
+    val undoEnabledFlow: StateFlow<Boolean> = _undoEnabledFlow.asStateFlow()
+
+    private val _undoAutoClearPolicyFlow = MutableStateFlow(UndoAutoClearPolicy.FIVE_MINUTES)
+    val undoAutoClearPolicyFlow: StateFlow<UndoAutoClearPolicy> = _undoAutoClearPolicyFlow.asStateFlow()
+
+    private val _phoneHeightScaleFlow = MutableStateFlow(clampKeyboardHeightScale(initialPhoneHeightScale))
+    val phoneHeightScaleFlow: StateFlow<Float> = _phoneHeightScaleFlow.asStateFlow()
+
+    private val _tabletHeightScaleFlow = MutableStateFlow(clampKeyboardHeightScale(initialTabletHeightScale))
+    val tabletHeightScaleFlow: StateFlow<Float> = _tabletHeightScaleFlow.asStateFlow()
+
+    private val initialSanitizedTheme = sanitizeThemeConfig(initialThemeConfig)
+    private val _themeConfigFlow = MutableStateFlow(initialSanitizedTheme)
+    val themeConfigFlow: StateFlow<KeyboardThemeConfig> = _themeConfigFlow.asStateFlow()
+
+    private val _showNumberHintsFlow = MutableStateFlow(initialSanitizedTheme.showNumberHints)
+    val showNumberHintsFlow: StateFlow<Boolean> = _showNumberHintsFlow.asStateFlow()
+
+    private val _showKeyBorderFlow = MutableStateFlow(initialSanitizedTheme.showKeyBorder)
+    val showKeyBorderFlow: StateFlow<Boolean> = _showKeyBorderFlow.asStateFlow()
+
+    private val _keyCornerRadiusDpFlow = MutableStateFlow(initialSanitizedTheme.keyCornerRadiusDp)
+    val keyCornerRadiusDpFlow: StateFlow<Float?> = _keyCornerRadiusDpFlow.asStateFlow()
+
+    private val _keyTouchAnimationsEnabledFlow = MutableStateFlow(initialKeyTouchAnimationsEnabled)
+    val keyTouchAnimationsEnabledFlow: StateFlow<Boolean> = _keyTouchAnimationsEnabledFlow.asStateFlow()
+
+    private val _predictions = MutableStateFlow<List<WordPrediction>>(emptyList())
+    val predictions: StateFlow<List<WordPrediction>> = _predictions.asStateFlow()
+
+    val recentEmojis: StateFlow<List<String>> = recentEmojiStore.recentEmojis
+
+    val detectedOtp: StateFlow<DetectedOtp?> = otpSessionStore.activeOtp
 
     private val _clipChips = MutableStateFlow<List<ClipChipUiModel>>(emptyList())
     val clipChips: StateFlow<List<ClipChipUiModel>> = _clipChips.asStateFlow()
@@ -94,9 +199,57 @@ class KetomKeyboardController(
     private val _filteredSnippets = MutableStateFlow<List<IndexedSnippetUiModel>>(emptyList())
     val filteredSnippets: StateFlow<List<IndexedSnippetUiModel>> = _filteredSnippets.asStateFlow()
 
-    // 50-entry / 50-character undo buffer
+    // Backspace hold-to-repeat / pull-down batching state (flushed once on ACTION_UP)
+    private val backspaceSessionLock = Any()
+    private val pendingBackspaceUndo = StringBuilder()
+    private var didWordHoldDeleteInSession = false
+    private var didRepeatStepInSession = false
+    private var lastHeldWordDeleted: String? = null
+    @Volatile
+    private var isBackspaceHoldActive = false
+
+    private inline fun updateUiState(crossinline transform: (KeyboardUiState) -> KeyboardUiState) {
+        val updated = _state.updateAndGet { transform(it) }
+        if (_layerFlow.value != updated.layer) _layerFlow.value = updated.layer
+        if (_shiftModeFlow.value != updated.shiftMode) _shiftModeFlow.value = updated.shiftMode
+        if (_undoBufferCountFlow.value != updated.undoBufferCount) {
+            _undoBufferCountFlow.value = updated.undoBufferCount
+        }
+        if (_lastDeletedPreviewFlow.value != updated.lastDeletedPreview) {
+            _lastDeletedPreviewFlow.value = updated.lastDeletedPreview
+        }
+        if (_isWordDeleteHighlightFlow.value != updated.isWordDeleteHighlight) {
+            _isWordDeleteHighlightFlow.value = updated.isWordDeleteHighlight
+        }
+        if (_swipeSelectedCharCountFlow.value != updated.swipeSelectedCharCount) {
+            _swipeSelectedCharCountFlow.value = updated.swipeSelectedCharCount
+        }
+        val backspaceHighlighted = updated.isWordDeleteHighlight || updated.swipeSelectedCharCount > 0
+        if (_isBackspaceHighlightedFlow.value != backspaceHighlighted) {
+            _isBackspaceHighlightedFlow.value = backspaceHighlighted
+        }
+        if (_isSpacebarCursorActiveFlow.value != updated.isSpacebarCursorActive) {
+            _isSpacebarCursorActiveFlow.value = updated.isSpacebarCursorActive
+        }
+        if (_cursorDeltaIndicatorFlow.value != updated.cursorDeltaIndicator) {
+            _cursorDeltaIndicatorFlow.value = updated.cursorDeltaIndicator
+        }
+        if (_removedPredictionNoticeFlow.value != updated.removedPredictionNotice) {
+            _removedPredictionNoticeFlow.value = updated.removedPredictionNotice
+        }
+        if (_isGlidingFlow.value != updated.isGliding) {
+            _isGlidingFlow.value = updated.isGliding
+        }
+    }
+
+    // 50-entry / 50-character undo buffer with configurable auto-clear timer
     private val undoLock = Any()
     private val undoStack = ArrayDeque<String>(MAX_UNDO_ITEMS)
+    private var lastUndoActivityMillis: Long = 0L
+    private var undoAutoClearPolicy: UndoAutoClearPolicy = UndoAutoClearPolicy.FIVE_MINUTES
+    private var undoAutoClearJob: Job? = null
+    @Volatile
+    private var undoEnabled: Boolean = initialUndoEnabled
 
     // In-memory preceding text cache to eliminate per-keystroke getTextBeforeCursor() Binder IPC
     private val cacheLock = Any()
@@ -107,18 +260,98 @@ class KetomKeyboardController(
     private var cacheMayBeTruncated = false
     @Volatile
     private var possiblyHasSelection = true
+    @Volatile
+    private var isIncognitoActive = false
+    @Volatile
+    private var previousTypingLayer: KeyboardLayer = KeyboardLayer.ALPHA
 
     private var backspaceHoldJob: Job? = null
     private var highlightResetJob: Job? = null
+    private var removedNoticeJob: Job? = null
     private var chipPrepJob: Job? = null
+    private var clipExpirationJob: Job? = null
     private var snippetPrepJob: Job? = null
+
+    private data class DismissedClipRecord(
+        val contentHash: Int,
+        val normalizedContent: String,
+        val clipUpdatedAtMillis: Long,
+        val dismissedAtMillis: Long,
+        val isIncognitoTransient: Boolean
+    )
+
+    private val clipDismissLock = Any()
+    private val dismissedClipRecords = LinkedHashMap<String, DismissedClipRecord>(32)
+    private var latestSourceClips: List<ClipboardEntity> = emptyList()
+    private var predictionJob: Job? = null
+    private var glideScoringJob: Job? = null
+    private var glideCommitJob: Job? = null
     private var cacheWarmJob: Job? = null
     private var settingsBindJob: Job? = null
+    private var adaptiveLoadJob: Job? = null
 
     private var didHoldActionTrigger = false
     private var swipeSelectActive = false
-    private var swipeSelectedCharLength = 0
-    private var swipeLastWordCount = 0
+    private var swipeSelectedUtf16Length = 0
+    private var swipeLastGraphemeCount = 0
+
+    // Coalescing 120Hz glide trajectory throttle state
+    private val glideThrottleLock = Any()
+    private var pendingGlideGeometry: GlideKeyboardGeometry? = null
+    private var pendingGlideSnapshot: List<GlidePoint>? = null
+    private var glideDirty: Boolean = false
+    private var lastGlideDispatchMs: Long = Long.MIN_VALUE / 4
+
+    // Prediction deduplication state
+    private var lastPredictionTail: String? = null
+    private var lastPredictionShift: ShiftMode? = null
+    private var lastPredictionAutoCap: Boolean = true
+    @Volatile
+    private var predictionsInvalidated: Boolean = true
+
+    // Glide session context & 1-tap alternate candidate replacement state
+    @Volatile
+    private var glidePreviousWord: String? = null
+    @Volatile
+    private var glideContextWords: List<String> = emptyList()
+    @Volatile
+    private var glideCapitalizeFirst: Boolean = false
+    @Volatile
+    private var glideAllCaps: Boolean = false
+    @Volatile
+    private var lastScoredGlidePointCount: Int = 0
+    @Volatile
+    private var lastGlideSwapLength: Int = 0
+    @Volatile
+    private var lastGlideSwapPrefixSpace: Boolean = false
+    @Volatile
+    private var lastGlideSwapPrevWord: String? = null
+    @Volatile
+    private var lastGlideSwapContextWords: List<String> = emptyList()
+
+    /**
+     * Loads persisted learned words and recent emojis on [ioDispatcher] without
+     * stalling the Main Thread, then refreshes initial word predictions.
+     */
+    fun loadAdaptiveStoresAsync(autoCapEnabled: Boolean = true) {
+        adaptiveLoadJob?.cancel()
+        adaptiveLoadJob = scope.launch(ioDispatcher) {
+            predictionEngine.loadDictionary()
+            recentEmojiStore.loadFromPersistence()
+            predictionsInvalidated = true
+            refreshPredictionsAsync(autoCapEnabled)
+        }
+    }
+
+    fun setIncognitoMode(enabled: Boolean) {
+        val wasIncognito = isIncognitoActive
+        isIncognitoActive = enabled
+        // Clear any ephemeral OTP and transient incognito chips captured during incognito when exiting
+        if (wasIncognito && !enabled) {
+            otpSessionStore.clearOtp()
+            clearTransientIncognitoClips()
+        }
+    }
 
     /**
      * Updates the active key-press haptic feedback intensity, duration, and enable state
@@ -132,14 +365,88 @@ class KetomKeyboardController(
         )
     }
 
+    fun setPhoneHeightScale(scale: Float) {
+        val clamped = clampKeyboardHeightScale(scale)
+        if (_phoneHeightScaleFlow.value != clamped) {
+            _phoneHeightScaleFlow.value = clamped
+        }
+    }
+
+    fun setTabletHeightScale(scale: Float) {
+        val clamped = clampKeyboardHeightScale(scale)
+        if (_tabletHeightScaleFlow.value != clamped) {
+            _tabletHeightScaleFlow.value = clamped
+        }
+    }
+
+    fun setKeyboardHeightScale(isTablet: Boolean, scale: Float): Float {
+        val clamped = clampKeyboardHeightScale(scale)
+        if (isTablet) {
+            setTabletHeightScale(clamped)
+        } else {
+            setPhoneHeightScale(clamped)
+        }
+        return clamped
+    }
+
+    fun stepKeyboardHeightScale(isTablet: Boolean, delta: Float): Float {
+        val current = activeHeightScale(isTablet)
+        val stepped = clampKeyboardHeightScale(((current + delta) * 20f).roundToLong() / 20f)
+        return setKeyboardHeightScale(isTablet, stepped)
+    }
+
+    fun activeHeightScale(isTablet: Boolean): Float =
+        if (isTablet) _tabletHeightScaleFlow.value else _phoneHeightScaleFlow.value
+
+    private fun sanitizeThemeConfig(config: KeyboardThemeConfig): KeyboardThemeConfig =
+        config.copy(
+            keyCornerRadiusDp = config.keyCornerRadiusDp?.let(::clampKeyCornerRadiusDp)
+        )
+
     /**
-     * Binds controller haptic intensity directly to a DataStore-backed [KetomSettings] flow
-     * so changes saved in Settings take effect immediately across key presses.
+     * Caches user theme visual overrides in memory with idempotent slice emission
+     * so typing, backspacing, and gestures never trigger I/O or unnecessary recompositions.
+     */
+    fun setThemeConfig(config: KeyboardThemeConfig) {
+        val sanitized = sanitizeThemeConfig(config)
+        if (_themeConfigFlow.value == sanitized) return
+        _themeConfigFlow.value = sanitized
+        if (_showNumberHintsFlow.value != sanitized.showNumberHints) {
+            _showNumberHintsFlow.value = sanitized.showNumberHints
+        }
+        if (_showKeyBorderFlow.value != sanitized.showKeyBorder) {
+            _showKeyBorderFlow.value = sanitized.showKeyBorder
+        }
+        if (_keyCornerRadiusDpFlow.value != sanitized.keyCornerRadiusDp) {
+            _keyCornerRadiusDpFlow.value = sanitized.keyCornerRadiusDp
+        }
+    }
+
+    fun resetThemeConfig() {
+        setThemeConfig(KeyboardThemeConfig())
+    }
+
+    fun setKeyTouchAnimationsEnabled(enabled: Boolean) {
+        if (_keyTouchAnimationsEnabledFlow.value != enabled) {
+            _keyTouchAnimationsEnabledFlow.value = enabled
+        }
+    }
+
+    /**
+     * Binds controller haptic intensity, Undo settings, height scales, theme cache, and incognito mode directly
+     * to a DataStore-backed [KetomSettings] flow so changes saved in Settings take effect immediately.
      */
     fun bindHapticSettings(settingsFlow: Flow<KetomSettings>) {
         settingsBindJob?.cancel()
         settingsBindJob = scope.launch {
             settingsFlow.collectLatest { settings ->
+                isIncognitoActive = settings.incognitoMode
+                setUndoEnabled(settings.undoEnabled)
+                setUndoAutoClearPolicy(settings.undoAutoClearPolicy)
+                setPhoneHeightScale(settings.phoneKeyboardHeightScale)
+                setTabletHeightScale(settings.tabletKeyboardHeightScale)
+                setThemeConfig(settings.keyboardTheme)
+                setKeyTouchAnimationsEnabled(settings.keyTouchAnimationsEnabled)
                 updateHapticConfig(
                     enabled = settings.hapticEnabled,
                     intensity = settings.hapticStrength,
@@ -150,13 +457,295 @@ class KetomKeyboardController(
     }
 
     /**
+     * Enables or disables the Undo history feature.
+     * Turning it off immediately clears the undo stack, stops recording new undo entries,
+     * and hides the Undo chip without disturbing typing latency.
+     */
+    fun setUndoEnabled(enabled: Boolean) {
+        if (undoEnabled == enabled &&
+            _undoEnabledFlow.value == enabled &&
+            _state.value.undoEnabled == enabled
+        ) {
+            return
+        }
+        undoEnabled = enabled
+        if (_undoEnabledFlow.value != enabled) {
+            _undoEnabledFlow.value = enabled
+        }
+        if (!enabled) {
+            synchronized(undoLock) {
+                clearUndoStackLocked()
+            }
+            synchronized(backspaceSessionLock) {
+                pendingBackspaceUndo.setLength(0)
+            }
+            updateUiState { current ->
+                if (current.undoEnabled || current.undoBufferCount > 0 || current.isWordDeleteHighlight) {
+                    current.copy(
+                        undoEnabled = false,
+                        undoBufferCount = 0,
+                        lastDeletedPreview = null,
+                        isWordDeleteHighlight = false
+                    )
+                } else {
+                    current
+                }
+            }
+        } else {
+            updateUiState { current ->
+                if (!current.undoEnabled) current.copy(undoEnabled = true) else current
+            }
+        }
+    }
+
+    /**
+     * Updates the Undo auto-clear duration policy (Off, 5m, 10m, 15m).
+     * Immediately clears stale entries if the newly selected timeout has already elapsed,
+     * or reschedules the single lightweight coroutine timer without leaking jobs.
+     */
+    fun setUndoAutoClearPolicy(policy: UndoAutoClearPolicy) {
+        if (undoAutoClearPolicy == policy &&
+            _undoAutoClearPolicyFlow.value == policy &&
+            _state.value.undoAutoClearPolicy == policy
+        ) {
+            return
+        }
+        val now = clockMillis()
+        var cleared = false
+        synchronized(undoLock) {
+            undoAutoClearPolicy = policy
+            val duration = policy.durationMillis
+            if (!undoEnabled || duration == null) {
+                undoAutoClearJob?.cancel()
+                undoAutoClearJob = null
+            } else if (undoStack.isNotEmpty()) {
+                if (lastUndoActivityMillis > 0L && (now - lastUndoActivityMillis) >= duration) {
+                    clearUndoStackLocked()
+                    cleared = true
+                } else {
+                    scheduleUndoAutoClearLocked(now)
+                }
+            }
+        }
+        if (_undoAutoClearPolicyFlow.value != policy) {
+            _undoAutoClearPolicyFlow.value = policy
+        }
+        updateUiState { current ->
+            when {
+                cleared -> current.copy(
+                    undoAutoClearPolicy = policy,
+                    undoBufferCount = 0,
+                    lastDeletedPreview = null
+                )
+                current.undoAutoClearPolicy != policy -> current.copy(
+                    undoAutoClearPolicy = policy
+                )
+                else -> current
+            }
+        }
+    }
+
+    /**
+     * Verifies whether the undo buffer has exceeded its configured auto-clear duration.
+     * Safe to invoke on IME show, undo tap, or undo push without blocking typing.
+     */
+    fun checkUndoExpiration(): Boolean {
+        if (!undoEnabled) return false
+        val now = clockMillis()
+        val expired = synchronized(undoLock) {
+            val expiredNow = isUndoExpiredLocked(now)
+            if (expiredNow) {
+                clearUndoStackLocked()
+            } else if (undoStack.isNotEmpty()) {
+                scheduleUndoAutoClearLocked(now)
+            }
+            expiredNow
+        }
+        if (expired) {
+            updateUiState { it.copy(undoBufferCount = 0, lastDeletedPreview = null) }
+        }
+        return expired
+    }
+
+    /**
+     * Lifecycle hook when the IME window is shown: clears expired undo items and expired
+     * quick-paste chips, invalidates stale preceding text cache, and warms cache off Main Thread.
+     */
+    fun onImeShown(autoCapEnabled: Boolean) {
+        checkUndoExpiration()
+        pruneExpiredClipChips()
+        invalidateTextCache()
+        warmTextCacheAsync(autoCapEnabled)
+    }
+
+    /**
+     * Lifecycle hook when the IME window finishes or loses focus: cancels transient jobs,
+     * ends active bridge gesture sessions, expires stale chips, flushes any active backspace
+     * repeat batch, and clears transient incognito clips cleanly.
+     */
+    fun onImeFinished(isIncognito: Boolean = isIncognitoActive) {
+        backspaceHoldJob?.cancel()
+        backspaceHoldJob = null
+        predictionJob?.cancel()
+        predictionJob = null
+        glideScoringJob?.cancel()
+        glideScoringJob = null
+        glideCommitJob?.cancel()
+        glideCommitJob = null
+        highlightResetJob?.cancel()
+        highlightResetJob = null
+        removedNoticeJob?.cancel()
+        removedNoticeJob = null
+        cacheWarmJob?.cancel()
+        cacheWarmJob = null
+        chipPrepJob?.cancel()
+        chipPrepJob = null
+        snippetPrepJob?.cancel()
+        snippetPrepJob = null
+
+        synchronized(glideThrottleLock) {
+            pendingGlideGeometry = null
+            pendingGlideSnapshot = null
+            glideDirty = false
+        }
+        bridge.endCursorMoveSession()
+        bridge.endSelectionSwipeSession()
+
+        isBackspaceHoldActive = false
+        didHoldActionTrigger = false
+        swipeSelectActive = false
+        swipeSelectedUtf16Length = 0
+        swipeLastGraphemeCount = 0
+        lastGlideSwapLength = 0
+        lastScoredGlidePointCount = 0
+        if (_isBackspaceRepeatingFlow.value) {
+            _isBackspaceRepeatingFlow.value = false
+        }
+        flushPendingBackspaceUndo()
+        updateUiState { current ->
+            if (current.isGliding ||
+                current.isWordDeleteHighlight ||
+                current.swipeSelectedCharCount != 0 ||
+                current.isSpacebarCursorActive ||
+                current.cursorDeltaIndicator != 0 ||
+                current.removedPredictionNotice != null
+            ) {
+                current.copy(
+                    isGliding = false,
+                    isWordDeleteHighlight = false,
+                    swipeSelectedCharCount = 0,
+                    isSpacebarCursorActive = false,
+                    cursorDeltaIndicator = 0,
+                    removedPredictionNotice = null
+                )
+            } else {
+                current
+            }
+        }
+
+        val now = clockMillis()
+        synchronized(clipDismissLock) {
+            clipExpirationJob?.cancel()
+            clipExpirationJob = null
+            pruneDismissedRecordsLocked(now)
+            val current = _clipChips.value
+            val remaining = current.filterNot { model ->
+                val clip = model.entity
+                isClipExpiredLocked(clip, now) || (isIncognito && clip.id < 0L)
+            }
+            if (remaining.size != current.size) {
+                _clipChips.value = remaining
+            }
+            if (isIncognito) {
+                latestSourceClips = latestSourceClips.filterNot { it.id < 0L }
+                val iterator = dismissedClipRecords.entries.iterator()
+                while (iterator.hasNext()) {
+                    if (iterator.next().value.isIncognitoTransient) {
+                        iterator.remove()
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Full controller teardown when the owning IME Service or host view is destroyed.
+     */
+    fun destroy() {
+        onImeFinished(isIncognito = isIncognitoActive)
+        undoAutoClearJob?.cancel()
+        undoAutoClearJob = null
+        settingsBindJob?.cancel()
+        settingsBindJob = null
+        adaptiveLoadJob?.cancel()
+        adaptiveLoadJob = null
+        predictionEngine.dictionary.cancelPendingTasks()
+        recentEmojiStore.cancelPendingTasks()
+    }
+
+    /**
+     * Commits a tapped quick-paste chip into the active InputConnection while leaving the
+     * system clipboard and saved clipboard history untouched, immediately dismissing the chip
+     * and suppressing immediate re-surfacing until a genuinely newer clip is copied.
+     */
+    fun onClipChipTap(clip: ClipboardEntity, autoCapEnabled: Boolean) {
+        pasteText(clip.content, autoCapEnabled)
+        dismissClipChip(clip)
+    }
+
+    /**
+     * Dismisses a quick-paste chip from the top bar and remembers its content hash + timestamp
+     * so identical stale clipboard emissions do not re-surface the already-consumed chip.
+     */
+    fun dismissClipChip(clip: ClipboardEntity) {
+        val now = clockMillis()
+        synchronized(clipDismissLock) {
+            recordClipDismissedLocked(clip, now)
+            val current = _clipChips.value
+            val remaining = current.filterNot { matchesClip(it.entity, clip) }
+            if (remaining.size != current.size) {
+                _clipChips.value = remaining
+            }
+            scheduleClipExpirationLocked(remaining.map { it.entity }, now)
+        }
+    }
+
+    /**
+     * Removes any transient quick-paste chips whose TTL or explicit retention has elapsed.
+     */
+    fun pruneExpiredClipChips() {
+        val now = clockMillis()
+        synchronized(clipDismissLock) {
+            pruneDismissedRecordsLocked(now)
+            val current = _clipChips.value
+            if (current.isEmpty()) {
+                clipExpirationJob?.cancel()
+                clipExpirationJob = null
+                return
+            }
+            val remaining = current.filterNot { isClipExpiredLocked(it.entity, now) }
+            if (remaining.size != current.size) {
+                _clipChips.value = remaining
+            }
+            scheduleClipExpirationLocked(remaining.map { it.entity }, now)
+        }
+    }
+
+    /**
      * Precomputes clipboard chip display models off the Main Thread (Dispatchers.Default)
-     * so the top keyboard strip never performs string sanitization or enum parsing on frame draw.
+     * while filtering out already-consumed/dismissed items and TTL-expired transient chips.
      */
     fun updateClipboardChipsAsync(clips: List<ClipboardEntity>) {
+        synchronized(clipDismissLock) {
+            latestSourceClips = clips
+        }
         chipPrepJob?.cancel()
         chipPrepJob = scope.launch(computeDispatcher) {
-            val prepared = clips.take(MAX_RECENT_CLIP_CHIPS).map { clip ->
+            val now = clockMillis()
+            val candidateClips = synchronized(clipDismissLock) {
+                filterActiveClipsLocked(clips, now).take(MAX_RECENT_CLIP_CHIPS)
+            }
+            val prepared = candidateClips.map { clip ->
                 ClipChipUiModel(
                     entity = clip,
                     previewText = clip.content.replace('\n', ' ').take(24),
@@ -164,7 +753,14 @@ class KetomKeyboardController(
                     isTabletSource = clip.deviceType == DeviceType.TABLET.wireValue
                 )
             }
-            _clipChips.value = prepared
+            synchronized(clipDismissLock) {
+                // Re-verify against any tap/dismiss that occurred while mapping on computeDispatcher
+                val finalModels = prepared.filterNot { model ->
+                    isClipSuppressedOrExpiredLocked(model.entity, now)
+                }
+                _clipChips.value = finalModels
+                scheduleClipExpirationLocked(finalModels.map { it.entity }, now)
+            }
         }
     }
 
@@ -218,11 +814,12 @@ class KetomKeyboardController(
             possiblyHasSelection = true
             precedingTextCache.setLength(0)
         }
+        predictionsInvalidated = true
     }
 
     /**
      * Warms the preceding text cache off the Main Thread (Dispatchers.IO) on focus changes,
-     * then updates auto-capitalization without stalling UI layout/draw.
+     * then updates auto-capitalization and word predictions without stalling UI layout/draw.
      */
     fun warmTextCacheAsync(autoCapEnabled: Boolean) {
         cacheWarmJob?.cancel()
@@ -235,31 +832,40 @@ class KetomKeyboardController(
                 cacheMayBeTruncated = snapshot.length >= MAX_TEXT_CACHE_CHARS
                 possiblyHasSelection = true
             }
+            predictionsInvalidated = true
             if (autoCapEnabled && _state.value.shiftMode != ShiftMode.CAPS_LOCK) {
                 val shouldCap = shouldAutoCapitalize(snapshot)
-                _state.update {
+                updateUiState {
                     it.copy(shiftMode = if (shouldCap) ShiftMode.SHIFT_ONCE else ShiftMode.LOWERCASE)
                 }
             }
+            refreshPredictionsAsync(autoCapEnabled)
         }
     }
 
     /**
-     * Hydrates the preceding text cache from the bridge once and syncs auto-capitalization.
-     * Use [invalidateTextCache] + [syncAutoCapitalization] on editor focus changes.
+     * Hydrates the preceding text cache from the bridge once and syncs auto-capitalization
+     * and word predictions.
      */
     fun syncAutoCapitalization(autoCapEnabled: Boolean) {
+        finishPendingBackspaceRepeatSessionIfActive()
         val before = hydratePrecedingTextCacheFromBridge(64)
-        if (!autoCapEnabled) return
-        if (_state.value.shiftMode == ShiftMode.CAPS_LOCK) return
-
-        val shouldCap = shouldAutoCapitalize(before)
-        _state.update {
-            it.copy(shiftMode = if (shouldCap) ShiftMode.SHIFT_ONCE else ShiftMode.LOWERCASE)
+        if (autoCapEnabled && _state.value.shiftMode != ShiftMode.CAPS_LOCK) {
+            val shouldCap = shouldAutoCapitalize(before)
+            updateUiState {
+                it.copy(shiftMode = if (shouldCap) ShiftMode.SHIFT_ONCE else ShiftMode.LOWERCASE)
+            }
         }
+        refreshPredictionsAsync(autoCapEnabled)
     }
 
-    fun onKeyTap(rawLabel: String, autoCapEnabled: Boolean) {
+    fun onKeyTap(
+        rawLabel: String,
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean = isIncognitoActive
+    ): String {
+        finishPendingBackspaceRepeatSessionIfActive()
+        lastGlideSwapLength = 0
         emitHaptic(1.0f)
         val currentState = _state.value
         val charToInsert = if (currentState.layer == KeyboardLayer.ALPHA &&
@@ -274,32 +880,142 @@ class KetomKeyboardController(
             rawLabel
         }
 
+        // Learn word before punctuation / whitespace boundary if applicable
+        if (charToInsert.length == 1 && isWordBoundaryChar(charToInsert[0])) {
+            learnCompletedWordFromCache(isIncognito)
+        }
+
         bridge.commitText(charToInsert)
         appendToPrecedingCache(charToInsert)
 
         if (currentState.layer == KeyboardLayer.ALPHA) {
             if (currentState.shiftMode == ShiftMode.SHIFT_ONCE) {
-                _state.update { it.copy(shiftMode = ShiftMode.LOWERCASE) }
+                updateUiState { it.copy(shiftMode = ShiftMode.LOWERCASE) }
             }
             if (charToInsert == " " || charToInsert == "\n") {
                 syncAutoCapitalizationFromCache(autoCapEnabled)
             }
         }
+        refreshPredictionsAsync(autoCapEnabled)
+        return charToInsert
     }
 
-    fun onEnterTap(autoCapEnabled: Boolean) {
+    /**
+     * Fast path for iPad-style pull-down / flick-to-type on Q–P keys:
+     * immediately replaces the tentative ACTION_DOWN letter with the mapped digit (1–0)
+     * before finger release without waiting on any long-press timer.
+     */
+    fun onKeyFlickAlternate(
+        replacedText: String,
+        alternateText: String,
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean = isIncognitoActive
+    ) {
+        commitAlternateKeyReplacement(
+            replacedText = replacedText,
+            alternateText = alternateText,
+            hapticMultiplier = 0.95f,
+            autoCapEnabled = autoCapEnabled,
+            isIncognito = isIncognito
+        )
+    }
+
+    /**
+     * Long-press fallback on Q–P keys: atomically replaces the tentative letter committed
+     * on ACTION_DOWN with its mapped digit (1–0) without leaving an unwanted character behind.
+     */
+    fun onKeyLongPressAlternate(
+        replacedText: String,
+        alternateText: String,
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean = isIncognitoActive
+    ) {
+        commitAlternateKeyReplacement(
+            replacedText = replacedText,
+            alternateText = alternateText,
+            hapticMultiplier = 1.15f,
+            autoCapEnabled = autoCapEnabled,
+            isIncognito = isIncognito
+        )
+    }
+
+    private fun commitAlternateKeyReplacement(
+        replacedText: String,
+        alternateText: String,
+        hapticMultiplier: Float,
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean
+    ) {
+        lastGlideSwapLength = 0
+        emitHaptic(hapticMultiplier)
+        bridge.replaceTextBeforeCursor(replacedText.length, alternateText)
+        removeFromPrecedingCacheTail(replacedText.length)
+        appendToPrecedingCache(alternateText)
+
+        if (alternateText.length == 1 && isWordBoundaryChar(alternateText[0])) {
+            learnCompletedWordFromCache(isIncognito)
+        }
+        if (autoCapEnabled && _state.value.shiftMode == ShiftMode.SHIFT_ONCE) {
+            syncAutoCapitalizationFromCache(autoCapEnabled)
+        }
+        refreshPredictionsAsync(autoCapEnabled)
+    }
+
+    /**
+     * Commits a fast burst-repeat character triggered by the hold-and-pull-down gesture.
+     */
+    fun onKeyBurstRepeatStep(
+        rawLabel: String,
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean = isIncognitoActive
+    ) {
+        lastGlideSwapLength = 0
+        emitHaptic(0.35f)
+        val currentState = _state.value
+        val charToInsert = if (currentState.layer == KeyboardLayer.ALPHA &&
+            rawLabel.length == 1 &&
+            rawLabel[0].isLetter()
+        ) {
+            when (currentState.shiftMode) {
+                ShiftMode.LOWERCASE -> rawLabel.lowercase()
+                ShiftMode.SHIFT_ONCE, ShiftMode.CAPS_LOCK -> rawLabel.uppercase()
+            }
+        } else {
+            rawLabel
+        }
+
+        if (charToInsert.length == 1 && isWordBoundaryChar(charToInsert[0])) {
+            learnCompletedWordFromCache(isIncognito)
+        }
+        bridge.commitText(charToInsert)
+        appendToPrecedingCache(charToInsert)
+
+        if (currentState.layer == KeyboardLayer.ALPHA && currentState.shiftMode == ShiftMode.SHIFT_ONCE) {
+            updateUiState { it.copy(shiftMode = ShiftMode.LOWERCASE) }
+        }
+        refreshPredictionsAsync(autoCapEnabled)
+    }
+
+    fun onEnterTap(
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean = isIncognitoActive
+    ) {
+        finishPendingBackspaceRepeatSessionIfActive()
+        lastGlideSwapLength = 0
         emitHaptic(1.1f)
+        learnCompletedWordFromCache(isIncognito)
         bridge.performEnterAction()
         appendToPrecedingCache("\n")
         if (autoCapEnabled && _state.value.shiftMode != ShiftMode.CAPS_LOCK) {
             syncAutoCapitalizationFromCache(autoCapEnabled)
         }
+        refreshPredictionsAsync(autoCapEnabled)
     }
 
     fun onShiftTap(lastTapMillis: Long, nowMillis: Long): Long {
         emitHaptic(1.0f)
         val isDoubleTap = (nowMillis - lastTapMillis) < 320L
-        _state.update { current ->
+        updateUiState { current ->
             val next = when {
                 isDoubleTap -> ShiftMode.CAPS_LOCK
                 current.shiftMode == ShiftMode.LOWERCASE -> ShiftMode.SHIFT_ONCE
@@ -307,44 +1023,495 @@ class KetomKeyboardController(
             }
             current.copy(shiftMode = next)
         }
+        refreshPredictionsAsync(autoCapEnabled = true)
         return nowMillis
     }
 
     fun toggleSymbolsLayer() {
         emitHaptic(1.0f)
-        _state.update {
+        updateUiState {
             val next = if (it.layer == KeyboardLayer.ALPHA) KeyboardLayer.SYMBOLS_1 else KeyboardLayer.ALPHA
+            previousTypingLayer = next
             it.copy(layer = next)
         }
     }
 
     fun cycleSymbolSubLayer() {
         emitHaptic(1.0f)
-        _state.update {
+        updateUiState {
             val next = if (it.layer == KeyboardLayer.SYMBOLS_1) KeyboardLayer.SYMBOLS_2 else KeyboardLayer.SYMBOLS_1
+            previousTypingLayer = next
             it.copy(layer = next)
         }
     }
 
+    fun toggleEmojiLayer() {
+        emitHaptic(1.0f)
+        updateUiState { current ->
+            if (current.layer == KeyboardLayer.EMOJI) {
+                val restore = if (previousTypingLayer == KeyboardLayer.EMOJI) KeyboardLayer.ALPHA else previousTypingLayer
+                current.copy(layer = restore)
+            } else {
+                previousTypingLayer = current.layer
+                current.copy(layer = KeyboardLayer.EMOJI)
+            }
+        }
+    }
+
+    fun openTypingLayerFromEmoji() {
+        emitHaptic(1.0f)
+        updateUiState { current ->
+            val restore = if (previousTypingLayer == KeyboardLayer.EMOJI) KeyboardLayer.ALPHA else previousTypingLayer
+            current.copy(layer = restore)
+        }
+    }
+
+    fun onEmojiTap(
+        emoji: String,
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean = isIncognitoActive
+    ) {
+        finishPendingBackspaceRepeatSessionIfActive()
+        lastGlideSwapLength = 0
+        emitHaptic(0.95f)
+        bridge.commitText(emoji)
+        appendToPrecedingCache(emoji)
+        recentEmojiStore.recordEmoji(emoji, isIncognito = isIncognito, scope = scope)
+        syncAutoCapitalizationFromCache(autoCapEnabled)
+        refreshPredictionsAsync(autoCapEnabled)
+    }
+
+    /**
+     * Evaluates an incoming text payload (clipboard or notification) for a 4–8 digit OTP
+     * strictly in memory. Never persists OTPs to disk, Room, or PredictionEngine.
+     */
+    fun publishOtpCandidate(rawText: String, source: OtpSource): String? {
+        val code = OtpExtractor.extract(rawText) ?: return null
+        otpSessionStore.publishOtp(code = code, source = source)
+        return code
+    }
+
+    /**
+     * Commits the active detected OTP directly to the target InputConnection, clears the chip
+     * immediately after pasting, and never learns or records the OTP in user dictionaries.
+     */
+    fun onOtpTap(
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean = isIncognitoActive
+    ) {
+        val otp = detectedOtp.value ?: return
+        finishPendingBackspaceRepeatSessionIfActive()
+        lastGlideSwapLength = 0
+        emitHaptic(1.0f)
+        bridge.commitText(otp.code)
+        if (!isIncognito) {
+            appendToPrecedingCache(otp.code)
+        } else {
+            invalidateTextCache()
+        }
+        otpSessionStore.clearOtp()
+        syncAutoCapitalizationFromCache(autoCapEnabled)
+        refreshPredictionsAsync(autoCapEnabled)
+    }
+
+    fun dismissOtp() {
+        emitHaptic(0.65f)
+        otpSessionStore.clearOtp()
+    }
+
+    fun onPredictionTap(
+        prediction: WordPrediction,
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean = isIncognitoActive
+    ) {
+        finishPendingBackspaceRepeatSessionIfActive()
+        emitHaptic(0.95f)
+        if (lastGlideSwapLength > 0) {
+            val prefixSpace = if (lastGlideSwapPrefixSpace) " " else ""
+            val replacement = "$prefixSpace${prediction.displayWord} "
+            bridge.replaceTextBeforeCursor(lastGlideSwapLength, replacement)
+            removeFromPrecedingCacheTail(lastGlideSwapLength)
+            appendToPrecedingCache(replacement)
+            lastGlideSwapLength = replacement.length
+
+            predictionEngine.recordCommittedWord(
+                word = prediction.word,
+                previousWord = lastGlideSwapPrevWord,
+                isIncognito = isIncognito,
+                scope = scope,
+                contextWords = lastGlideSwapContextWords
+            )
+
+            if (_state.value.shiftMode == ShiftMode.SHIFT_ONCE) {
+                updateUiState { it.copy(shiftMode = ShiftMode.LOWERCASE) }
+            }
+            syncAutoCapitalizationFromCache(autoCapEnabled)
+            return
+        }
+
+        val tail = getCachedTextBeforeCursor(PREDICTION_CONTEXT_CHARS)
+        val ctx = PredictionEngine.extractContext(tail)
+
+        if (ctx.currentPrefix.isNotEmpty()) {
+            bridge.deleteSurroundingTextFast(ctx.currentPrefix.length, 0, checkSelection = possiblyHasSelection)
+            removeFromPrecedingCacheTail(ctx.currentPrefix.length)
+        }
+
+        val textToCommit = "${prediction.displayWord} "
+        bridge.commitText(textToCommit)
+        appendToPrecedingCache(textToCommit)
+
+        predictionEngine.recordCommittedWord(
+            word = prediction.word,
+            previousWord = ctx.previousWord,
+            isIncognito = isIncognito,
+            scope = scope,
+            contextWords = ctx.contextWords
+        )
+
+        if (_state.value.shiftMode == ShiftMode.SHIFT_ONCE) {
+            updateUiState { it.copy(shiftMode = ShiftMode.LOWERCASE) }
+        }
+        syncAutoCapitalizationFromCache(autoCapEnabled)
+        refreshPredictionsAsync(autoCapEnabled)
+    }
+
+    /**
+     * Begins a glide typing gesture: removes the tentative ACTION_DOWN character so
+     * no stray letter remains, captures sentence/bigram context, and primes live candidate scoring.
+     */
+    fun onGlideStart(
+        replacedInitialText: String,
+        autoCapEnabled: Boolean
+    ) {
+        synchronized(glideThrottleLock) {
+            pendingGlideGeometry = null
+            pendingGlideSnapshot = null
+            glideDirty = false
+            lastGlideDispatchMs = Long.MIN_VALUE / 4
+        }
+        glideScoringJob?.cancel()
+        glideCommitJob?.cancel()
+        lastGlideSwapLength = 0
+        lastScoredGlidePointCount = 0
+
+        val startedUpper = replacedInitialText.firstOrNull()?.isUpperCase() == true
+        if (replacedInitialText.isNotEmpty()) {
+            bridge.deleteSurroundingTextFast(replacedInitialText.length, 0, checkSelection = false)
+            removeFromPrecedingCacheTail(replacedInitialText.length)
+        }
+
+        val tail = getCachedTextBeforeCursor(PREDICTION_CONTEXT_CHARS)
+        val ctx = PredictionEngine.extractContext(tail)
+        glidePreviousWord = ctx.previousWord
+        glideContextWords = ctx.contextWords
+        glideAllCaps = _state.value.shiftMode == ShiftMode.CAPS_LOCK
+        glideCapitalizeFirst = glideAllCaps || startedUpper || (autoCapEnabled && ctx.isSentenceStart)
+
+        if (startedUpper && _state.value.shiftMode == ShiftMode.LOWERCASE) {
+            updateUiState { it.copy(shiftMode = ShiftMode.SHIFT_ONCE, isGliding = true) }
+        } else {
+            updateUiState { it.copy(isGliding = true) }
+        }
+        emitHaptic(0.55f)
+    }
+
+    /**
+     * Updates candidate predictions asynchronously on [computeDispatcher] while the user
+     * glides across letter keys, coalescing 120Hz touch moves onto a steady cadence so
+     * scoring never starves or churns allocations on the Main Thread.
+     */
+    fun onGlideTrajectoryUpdate(
+        geometry: GlideKeyboardGeometry,
+        points: List<GlidePoint>,
+        autoCapEnabled: Boolean
+    ) {
+        if (points.size < 2) return
+        val snapshot = ArrayList(points)
+        val shouldLaunch = synchronized(glideThrottleLock) {
+            if (glideScoringJob?.isActive == true) {
+                pendingGlideGeometry = geometry
+                pendingGlideSnapshot = snapshot
+                glideDirty = true
+                false
+            } else {
+                pendingGlideGeometry = geometry
+                pendingGlideSnapshot = snapshot
+                glideDirty = true
+                true
+            }
+        }
+        if (!shouldLaunch) return
+
+        val prevWord = glidePreviousWord
+        val capFirst = glideCapitalizeFirst
+        val allCaps = glideAllCaps
+        glideScoringJob = scope.launch(computeDispatcher) {
+            while (true) {
+                var currGeom: GlideKeyboardGeometry? = null
+                var currPts: List<GlidePoint>? = null
+                synchronized(glideThrottleLock) {
+                    if (glideDirty && pendingGlideGeometry != null && pendingGlideSnapshot != null) {
+                        currGeom = pendingGlideGeometry
+                        currPts = pendingGlideSnapshot
+                        pendingGlideGeometry = null
+                        pendingGlideSnapshot = null
+                        glideDirty = false
+                    }
+                }
+                val geom = currGeom ?: break
+                val pts = currPts ?: break
+
+                val sinceLastMs = clockMillis() - lastGlideDispatchMs
+                if (sinceLastMs in 0 until GLIDE_SCORING_INTERVAL_MS) {
+                    delay(GLIDE_SCORING_INTERVAL_MS - sinceLastMs)
+                    synchronized(glideThrottleLock) {
+                        if (glideDirty && pendingGlideGeometry != null && pendingGlideSnapshot != null) {
+                            currGeom = pendingGlideGeometry
+                            currPts = pendingGlideSnapshot
+                            pendingGlideGeometry = null
+                            pendingGlideSnapshot = null
+                            glideDirty = false
+                        }
+                    }
+                }
+
+                val evalGeom = currGeom ?: geom
+                val evalPts = currPts ?: pts
+                lastGlideDispatchMs = clockMillis()
+                val ranked = glideTypingEngine.rankCandidates(
+                    geometry = evalGeom,
+                    trajectory = evalPts,
+                    previousWord = prevWord,
+                    capitalizeFirst = capFirst,
+                    allCaps = allCaps,
+                    limit = MAX_PREDICTIONS
+                )
+                lastScoredGlidePointCount = evalPts.size
+                if (ranked.isNotEmpty()) {
+                    _predictions.value = ranked
+                }
+
+                val hasPending = synchronized(glideThrottleLock) { glideDirty }
+                if (!hasPending) break
+            }
+        }
+    }
+
+    /**
+     * Finalizes the glide gesture on finger release: evaluates the complete trajectory off the
+     * Main Thread (reusing pre-scored results when current), commits the top candidate cleanly
+     * into [InputConnection], records adaptive frequency/bigrams (unless [isIncognito]), and keeps
+     * alternate candidates available for instant 1-tap swap in the suggestion strip.
+     */
+    fun onGlideComplete(
+        geometry: GlideKeyboardGeometry,
+        points: List<GlidePoint>,
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean = isIncognitoActive
+    ) {
+        synchronized(glideThrottleLock) {
+            pendingGlideGeometry = null
+            pendingGlideSnapshot = null
+            glideDirty = false
+        }
+        glideScoringJob?.cancel()
+        glideCommitJob?.cancel()
+        val snapshot = ArrayList(points)
+        val prevWord = glidePreviousWord
+        val capFirst = glideCapitalizeFirst
+        val allCaps = glideAllCaps
+
+        val cachedPredictions = _predictions.value
+        if (lastScoredGlidePointCount == snapshot.size && cachedPredictions.isNotEmpty()) {
+            commitGlideCandidates(
+                ranked = cachedPredictions,
+                previousWord = prevWord,
+                autoCapEnabled = autoCapEnabled,
+                isIncognito = isIncognito
+            )
+            return
+        }
+
+        glideCommitJob = scope.launch(computeDispatcher) {
+            val ranked = glideTypingEngine.rankCandidates(
+                geometry = geometry,
+                trajectory = snapshot,
+                previousWord = prevWord,
+                capitalizeFirst = capFirst,
+                allCaps = allCaps,
+                limit = MAX_PREDICTIONS
+            )
+            commitGlideCandidates(
+                ranked = ranked,
+                previousWord = prevWord,
+                autoCapEnabled = autoCapEnabled,
+                isIncognito = isIncognito
+            )
+        }
+    }
+
+    fun onGlideCancel(autoCapEnabled: Boolean) {
+        synchronized(glideThrottleLock) {
+            pendingGlideGeometry = null
+            pendingGlideSnapshot = null
+            glideDirty = false
+        }
+        glideScoringJob?.cancel()
+        glideCommitJob?.cancel()
+        lastScoredGlidePointCount = 0
+        lastGlideSwapLength = 0
+        predictionsInvalidated = true
+        updateUiState { it.copy(isGliding = false) }
+        refreshPredictionsAsync(autoCapEnabled)
+    }
+
+    private fun commitGlideCandidates(
+        ranked: List<WordPrediction>,
+        previousWord: String?,
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean
+    ) {
+        val top = ranked.firstOrNull()
+        if (top == null) {
+            updateUiState { it.copy(isGliding = false) }
+            refreshPredictionsAsync(autoCapEnabled)
+            return
+        }
+
+        val tail = readCacheTailForPrediction()
+        val needsLeadingSpace = tail.isNotEmpty() && PredictionEngine.isWordChar(tail.last())
+        val committedText = if (needsLeadingSpace) {
+            " ${top.displayWord} "
+        } else {
+            "${top.displayWord} "
+        }
+
+        emitHaptic(0.95f)
+        bridge.commitText(committedText)
+        appendToPrecedingCache(committedText)
+        pushToUndo(committedText)
+
+        val contextWords = glideContextWords
+        predictionEngine.recordCommittedWord(
+            word = top.word,
+            previousWord = previousWord,
+            isIncognito = isIncognito,
+            scope = scope,
+            contextWords = contextWords
+        )
+
+        lastGlideSwapLength = committedText.length
+        lastGlideSwapPrefixSpace = needsLeadingSpace
+        lastGlideSwapPrevWord = previousWord
+        lastGlideSwapContextWords = contextWords
+        lastScoredGlidePointCount = 0
+
+        val nextShift = if (_state.value.shiftMode == ShiftMode.CAPS_LOCK) {
+            ShiftMode.CAPS_LOCK
+        } else {
+            ShiftMode.LOWERCASE
+        }
+        updateUiState { it.copy(isGliding = false, shiftMode = nextShift) }
+        _predictions.value = ranked
+    }
+
+    fun onPredictionLongPressRemove(
+        word: String,
+        autoCapEnabled: Boolean = true,
+        isIncognito: Boolean = isIncognitoActive
+    ) {
+        emitHaptic(0.75f)
+        val removed = predictionEngine.removeLearnedWord(
+            word = word,
+            isIncognito = isIncognito,
+            scope = scope
+        )
+        if (removed) {
+            predictionsInvalidated = true
+            removedNoticeJob?.cancel()
+            updateUiState { it.copy(removedPredictionNotice = word) }
+            removedNoticeJob = scope.launch {
+                delay(1600L)
+                updateUiState { it.copy(removedPredictionNotice = null) }
+            }
+        }
+        refreshPredictionsAsync(autoCapEnabled)
+    }
+
+    fun refreshPredictionsAsync(autoCapEnabled: Boolean = true) {
+        // Defer prediction recomputation during continuous Backspace repeat to avoid strip jitter
+        if (_isBackspaceRepeatingFlow.value) return
+        val tail = readCacheTailForPrediction()
+        val shiftSnapshot = _state.value.shiftMode
+        if (!predictionsInvalidated &&
+            tail == lastPredictionTail &&
+            shiftSnapshot == lastPredictionShift &&
+            autoCapEnabled == lastPredictionAutoCap &&
+            predictionJob?.isActive != true
+        ) {
+            return
+        }
+        lastPredictionTail = tail
+        lastPredictionShift = shiftSnapshot
+        lastPredictionAutoCap = autoCapEnabled
+        predictionsInvalidated = false
+
+        predictionJob?.cancel()
+        predictionJob = scope.launch(computeDispatcher) {
+            val ctx = PredictionEngine.extractContext(tail)
+            val capitalizeFirst = autoCapEnabled && (ctx.isSentenceStart || shiftSnapshot != ShiftMode.LOWERCASE)
+            val ranked = predictionEngine.predict(
+                prefix = ctx.currentPrefix,
+                previousWord = ctx.previousWord,
+                capitalizeFirst = capitalizeFirst,
+                limit = MAX_PREDICTIONS,
+                contextWords = ctx.contextWords,
+                paragraphContextWords = ctx.paragraphContextWords
+            )
+            updateUiState { current ->
+                if (current.currentWordPrefix == ctx.currentPrefix) {
+                    current
+                } else {
+                    current.copy(currentWordPrefix = ctx.currentPrefix)
+                }
+            }
+            _predictions.value = ranked
+        }
+    }
+
     fun onBackspacePressDown(autoCapEnabled: Boolean) {
+        lastGlideSwapLength = 0
         didHoldActionTrigger = false
         swipeSelectActive = false
-        swipeSelectedCharLength = 0
-        swipeLastWordCount = 0
+        swipeSelectedUtf16Length = 0
+        swipeLastGraphemeCount = 0
+        isBackspaceHoldActive = true
+        if (_isBackspaceRepeatingFlow.value) {
+            _isBackspaceRepeatingFlow.value = false
+        }
+        synchronized(backspaceSessionLock) {
+            pendingBackspaceUndo.setLength(0)
+            didWordHoldDeleteInSession = false
+            didRepeatStepInSession = false
+            lastHeldWordDeleted = null
+        }
 
         backspaceHoldJob?.cancel()
         backspaceHoldJob = scope.launch {
-            // Phase 1: 300-600 ms hold -> delete preceding word + trailing whitespace with highlight
+            // Phase 1: 300-600 ms hold -> delete preceding word into batched session buffer (deferred undo/UI)
             delay(360L)
-            if (swipeSelectActive) return@launch
+            if (swipeSelectActive || !isBackspaceHoldActive) return@launch
             didHoldActionTrigger = true
-            deletePrecedingWordWithHighlight(autoCapEnabled)
+            _isBackspaceRepeatingFlow.value = true
+            deletePrecedingWordDeferred()
 
             // Phase 2: Past 600 ms -> accelerated character deletion (10 chars/s -> 35 chars/s over 1.5s)
+            // Batches undo and defers predictions/auto-cap/highlights until release to prevent UI jitter.
             delay(240L)
             val accelStart = System.currentTimeMillis()
-            while (!swipeSelectActive) {
-                val deleted = deleteSingleUnicodeChar(autoCapEnabled)
+            while (!swipeSelectActive && isBackspaceHoldActive) {
+                val deleted = deleteSingleUnicodeCharDeferred()
                 if (!deleted) break
                 val elapsed = (System.currentTimeMillis() - accelStart).coerceAtLeast(0L)
                 val progress = (elapsed.toFloat() / 1500f).coerceIn(0f, 1f)
@@ -359,117 +1526,233 @@ class KetomKeyboardController(
     fun onBackspaceRelease(autoCapEnabled: Boolean) {
         backspaceHoldJob?.cancel()
         backspaceHoldJob = null
+        isBackspaceHoldActive = false
+        if (_isBackspaceRepeatingFlow.value) {
+            _isBackspaceRepeatingFlow.value = false
+        }
 
         if (swipeSelectActive) {
-            val selectedCount = swipeSelectedCharLength
-            if (selectedCount > 0) {
+            flushPendingBackspaceUndo()
+            val selectedUtf16Count = swipeSelectedUtf16Length
+            if (selectedUtf16Count > 0) {
                 val selectedText = bridge.getSelectedText()
-                    ?: getCachedTextBeforeCursor(selectedCount)
-                bridge.clearSelectionToEnd()
+                    ?: getCachedTextBeforeCursor(selectedUtf16Count)
                 if (selectedText.isNotEmpty()) {
-                    bridge.deleteSurroundingText(selectedText.length, 0)
+                    // Delete active selection directly via commitText("", 1) inside bridge
+                    bridge.deleteSurroundingTextFast(selectedText.length, 0, checkSelection = true)
                     removeFromPrecedingCacheTail(selectedText.length)
                     pushToUndo(selectedText)
                     triggerWordHighlight(selectedText)
                     emitHaptic(1.2f)
+                } else {
+                    bridge.clearSelectionToEnd()
                 }
             } else {
                 bridge.clearSelectionToEnd()
             }
+            bridge.endSelectionSwipeSession()
             possiblyHasSelection = false
             swipeSelectActive = false
-            swipeSelectedCharLength = 0
-            swipeLastWordCount = 0
-            _state.update { it.copy(swipeSelectedWordCount = 0) }
+            swipeSelectedUtf16Length = 0
+            swipeLastGraphemeCount = 0
+            updateUiState { it.copy(swipeSelectedCharCount = 0) }
             syncAutoCapitalizationFromCache(autoCapEnabled)
+            refreshPredictionsAsync(autoCapEnabled)
             return
         }
 
         if (!didHoldActionTrigger) {
             deleteSingleUnicodeChar(autoCapEnabled)
+        } else {
+            // Flush batched hold-to-repeat / turbo deletion ONCE on release (zero mid-hold jitter)
+            val wordOnlyHold: Boolean
+            val wordPreview: String?
+            synchronized(backspaceSessionLock) {
+                wordOnlyHold = didWordHoldDeleteInSession && !didRepeatStepInSession
+                wordPreview = lastHeldWordDeleted
+                didWordHoldDeleteInSession = false
+                didRepeatStepInSession = false
+                lastHeldWordDeleted = null
+            }
+            flushPendingBackspaceUndo()
+            if (wordOnlyHold && !wordPreview.isNullOrEmpty()) {
+                triggerWordHighlight(wordPreview)
+            }
+            syncAutoCapitalizationFromCache(autoCapEnabled)
+            refreshPredictionsAsync(autoCapEnabled)
         }
         didHoldActionTrigger = false
     }
 
     /**
-     * Swipe left from Backspace: selects previous words progressively using the
-     * in-memory preceding text cache (zero repeated getTextBeforeCursor IPC);
-     * moving back right clears/shrinks selection.
+     * Swipe left from Backspace: selects characters one-by-one using live InputConnection
+     * selection offsets (`setSelection(cursorPos - charCount, cursorPos)`); dragging back
+     * to the right shrinks the selection smoothly or cancels deletion at 0.
      */
-    fun onBackspaceSwipeHorizontal(accumulatedDragPx: Float, stepWidthPx: Float) {
-        if (!swipeSelectActive && accumulatedDragPx < -stepWidthPx * 0.45f) {
+    fun onBackspaceSwipeHorizontal(
+        accumulatedDragPx: Float,
+        charStepWidthPx: Float,
+        activationThresholdPx: Float = charStepWidthPx * 0.65f
+    ) {
+        val safeStepPx = charStepWidthPx.coerceAtLeast(1f)
+        if (!swipeSelectActive && accumulatedDragPx < -activationThresholdPx) {
             backspaceHoldJob?.cancel()
+            backspaceHoldJob = null
+            isBackspaceHoldActive = false
+            if (_isBackspaceRepeatingFlow.value) {
+                _isBackspaceRepeatingFlow.value = false
+            }
+            flushPendingBackspaceUndo()
             swipeSelectActive = true
+            bridge.beginSelectionSwipeSession()
         }
         if (!swipeSelectActive) return
 
-        val desiredWords = if (accumulatedDragPx >= -stepWidthPx * 0.25f) {
+        val desiredChars = if (accumulatedDragPx >= -safeStepPx * 0.35f) {
             0
         } else {
-            ((-accumulatedDragPx) / stepWidthPx).toInt().coerceIn(0, 12)
+            ((-accumulatedDragPx) / safeStepPx).toInt().coerceIn(0, MAX_SWIPE_SELECT_CHARS)
         }
 
-        if (desiredWords == swipeLastWordCount) return
-        swipeLastWordCount = desiredWords
+        if (desiredChars == swipeLastGraphemeCount) return
 
-        if (desiredWords == 0) {
-            swipeSelectedCharLength = 0
+        if (desiredChars == 0) {
+            swipeLastGraphemeCount = 0
+            swipeSelectedUtf16Length = 0
             bridge.clearSelectionToEnd()
             possiblyHasSelection = false
-            _state.update { it.copy(swipeSelectedWordCount = 0) }
+            updateUiState { it.copy(swipeSelectedCharCount = 0) }
+            emitHaptic(0.35f)
             return
         }
 
-        val before = getCachedTextBeforeCursor(400)
-        val charLen = computeLastNWordsCharLength(before, desiredWords)
-        swipeSelectedCharLength = charLen
-        if (charLen > 0) {
-            bridge.setSelectionOffsets(before.length, charLen)
+        val before = getCachedTextBeforeCursor(MAX_TEXT_CACHE_CHARS)
+        val (graphemeCount, utf16Len) = computeLastNGraphemesLength(before, desiredChars)
+        if (graphemeCount == swipeLastGraphemeCount && utf16Len == swipeSelectedUtf16Length) {
+            return
+        }
+
+        swipeLastGraphemeCount = graphemeCount
+        swipeSelectedUtf16Length = utf16Len
+        if (utf16Len > 0) {
+            bridge.setSelectionOffsets(before.length, utf16Len)
             possiblyHasSelection = true
-            emitHaptic(0.6f)
+            emitHaptic(0.45f)
         } else {
             bridge.clearSelectionToEnd()
             possiblyHasSelection = false
         }
-        _state.update { it.copy(swipeSelectedWordCount = if (charLen > 0) desiredWords else 0) }
+        updateUiState { it.copy(swipeSelectedCharCount = graphemeCount) }
     }
 
     fun onUndoTap(autoCapEnabled: Boolean) {
-        val (chunk, remainingCount) = synchronized(undoLock) {
-            val popped = undoStack.removeLastOrNull() ?: return
-            popped to undoStack.size
+        if (!undoEnabled) return
+        lastGlideSwapLength = 0
+        val now = clockMillis()
+        var expired = false
+        var poppedChunk: String? = null
+        var remainingCount = 0
+        synchronized(undoLock) {
+            if (isUndoExpiredLocked(now)) {
+                clearUndoStackLocked()
+                expired = true
+            } else {
+                poppedChunk = undoStack.removeLastOrNull()
+                remainingCount = undoStack.size
+                if (poppedChunk != null) {
+                    if (remainingCount == 0) {
+                        lastUndoActivityMillis = 0L
+                        undoAutoClearJob?.cancel()
+                        undoAutoClearJob = null
+                    } else {
+                        lastUndoActivityMillis = now
+                        scheduleUndoAutoClearLocked(now)
+                    }
+                }
+            }
         }
+        if (expired) {
+            updateUiState { it.copy(undoBufferCount = 0, lastDeletedPreview = null) }
+            return
+        }
+        val chunk = poppedChunk ?: return
         emitHaptic(1.0f)
         bridge.commitText(chunk)
         appendToPrecedingCache(chunk)
-        _state.update {
+        updateUiState {
             it.copy(
                 undoBufferCount = remainingCount,
                 lastDeletedPreview = null
             )
         }
         syncAutoCapitalizationFromCache(autoCapEnabled)
+        refreshPredictionsAsync(autoCapEnabled)
+    }
+
+    /**
+     * Hold-and-pull-down on Backspace: immediately switches to rapid character-delete burst
+     * without waiting for the standard 600ms long-hold ramp. Batches undo & defers predictions
+     * until [onBackspaceRelease] to eliminate repeat-tick UI jitter.
+     */
+    fun onBackspaceTurboPullDownStep(autoCapEnabled: Boolean): Boolean {
+        backspaceHoldJob?.cancel()
+        backspaceHoldJob = null
+        didHoldActionTrigger = true
+        if (!_isBackspaceRepeatingFlow.value) {
+            _isBackspaceRepeatingFlow.value = true
+        }
+        return deleteSingleUnicodeCharDeferred()
+    }
+
+    /**
+     * Hold-and-pull-down on Spacebar: accepts the top prediction immediately when available,
+     * otherwise inserts a space. Returns the accepted display word or null.
+     */
+    fun onSpacebarPullDownQuickAction(
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean = isIncognitoActive
+    ): String? {
+        val topPrediction = _predictions.value.firstOrNull()
+        if (topPrediction != null) {
+            onPredictionTap(
+                prediction = topPrediction,
+                autoCapEnabled = autoCapEnabled,
+                isIncognito = isIncognito
+            )
+            return topPrediction.displayWord
+        }
+        onSpacebarTapCommit(autoCapEnabled = autoCapEnabled, isIncognito = isIncognito)
+        return null
     }
 
     fun onSpacebarTouchDown() {
         emitHaptic(0.85f)
     }
 
-    fun onSpacebarTapCommit(autoCapEnabled: Boolean) {
+    fun onSpacebarTapCommit(
+        autoCapEnabled: Boolean,
+        isIncognito: Boolean = isIncognitoActive
+    ) {
+        finishPendingBackspaceRepeatSessionIfActive()
+        lastGlideSwapLength = 0
         val currentState = _state.value
+        learnCompletedWordFromCache(isIncognito)
         bridge.commitText(" ")
         appendToPrecedingCache(" ")
 
         if (currentState.layer == KeyboardLayer.ALPHA) {
             if (currentState.shiftMode == ShiftMode.SHIFT_ONCE) {
-                _state.update { it.copy(shiftMode = ShiftMode.LOWERCASE) }
+                updateUiState { it.copy(shiftMode = ShiftMode.LOWERCASE) }
             }
             syncAutoCapitalizationFromCache(autoCapEnabled)
         }
+        refreshPredictionsAsync(autoCapEnabled)
     }
 
     fun onSpacebarDragStart() {
-        _state.update { it.copy(isSpacebarCursorActive = true, cursorDeltaIndicator = 0) }
+        lastGlideSwapLength = 0
+        bridge.beginCursorMoveSession()
+        updateUiState { it.copy(isSpacebarCursorActive = true, cursorDeltaIndicator = 0) }
     }
 
     fun onSpacebarCursorStep(steps: Int) {
@@ -477,33 +1760,71 @@ class KetomKeyboardController(
         val moved = bridge.moveCursorBy(steps)
         if (moved) {
             emitHaptic(0.45f)
-            _state.update { it.copy(cursorDeltaIndicator = it.cursorDeltaIndicator + steps) }
+            updateUiState { it.copy(cursorDeltaIndicator = it.cursorDeltaIndicator + steps) }
         }
     }
 
     fun onSpacebarDragEnd(autoCapEnabled: Boolean) {
-        _state.update { it.copy(isSpacebarCursorActive = false, cursorDeltaIndicator = 0) }
+        bridge.endCursorMoveSession()
+        updateUiState { it.copy(isSpacebarCursorActive = false, cursorDeltaIndicator = 0) }
         invalidateTextCache()
         syncAutoCapitalization(autoCapEnabled)
     }
 
     fun pasteText(text: String, autoCapEnabled: Boolean) {
+        finishPendingBackspaceRepeatSessionIfActive()
+        lastGlideSwapLength = 0
         emitHaptic(1.0f)
         bridge.commitText(text)
         appendToPrecedingCache(text)
         syncAutoCapitalizationFromCache(autoCapEnabled)
+        refreshPredictionsAsync(autoCapEnabled)
+    }
+
+    private fun learnCompletedWordFromCache(isIncognito: Boolean) {
+        if (isIncognito) return
+        val tail = readCacheTailForPrediction()
+        if (tail.isEmpty()) return
+        scope.launch(computeDispatcher) {
+            val ctx = PredictionEngine.extractContext(tail)
+            if (ctx.currentPrefix.isNotEmpty()) {
+                predictionEngine.recordCommittedWord(
+                    word = ctx.currentPrefix,
+                    previousWord = ctx.previousWord,
+                    isIncognito = false,
+                    scope = scope,
+                    contextWords = ctx.contextWords
+                )
+                predictionsInvalidated = true
+            }
+        }
+    }
+
+    private fun readCacheTailForPrediction(): String {
+        synchronized(cacheLock) {
+            if (!isCacheValid) return ""
+            val len = precedingTextCache.length
+            val start = (len - PREDICTION_CONTEXT_CHARS).coerceAtLeast(0)
+            return precedingTextCache.substring(start, len)
+        }
+    }
+
+    private fun isWordBoundaryChar(ch: Char): Boolean {
+        return ch.isWhitespace() || ch == '.' || ch == ',' || ch == '!' ||
+            ch == '?' || ch == ';' || ch == ':' || ch == ')' || ch == ']' || ch == '"'
     }
 
     private fun deleteSingleUnicodeChar(autoCapEnabled: Boolean): Boolean {
         if (possiblyHasSelection) {
             val selected = bridge.getSelectedText()
             if (!selected.isNullOrEmpty()) {
-                bridge.deleteSurroundingText(1, 0)
+                bridge.deleteSurroundingTextFast(1, 0, checkSelection = true)
                 invalidateTextCache()
                 possiblyHasSelection = false
                 pushToUndo(selected)
                 emitHaptic(0.9f)
                 syncAutoCapitalizationFromCache(autoCapEnabled)
+                refreshPredictionsAsync(autoCapEnabled)
                 return true
             }
             possiblyHasSelection = false
@@ -513,28 +1834,109 @@ class KetomKeyboardController(
         if (before.isEmpty()) return false
         val charCount = lastGraphemeLength(before)
         val deleted = before.takeLast(charCount)
-        bridge.deleteSurroundingText(charCount, 0)
+        bridge.deleteSurroundingTextFast(charCount, 0, checkSelection = false)
         removeFromPrecedingCacheTail(charCount)
         pushToUndo(deleted)
         emitHaptic(0.85f)
         syncAutoCapitalizationFromCache(autoCapEnabled)
+        refreshPredictionsAsync(autoCapEnabled)
         return true
     }
 
-    private fun deletePrecedingWordWithHighlight(autoCapEnabled: Boolean) {
+    /**
+     * Repeat-tick character deletion: updates only InputConnection + in-memory preceding cache
+     * and accumulates deleted text in [pendingBackspaceUndo] without updating Compose UI state or
+     * refreshing predictions until Backspace release.
+     */
+    private fun deleteSingleUnicodeCharDeferred(): Boolean {
+        if (possiblyHasSelection) {
+            val selected = bridge.getSelectedText()
+            if (!selected.isNullOrEmpty()) {
+                bridge.deleteSurroundingTextFast(1, 0, checkSelection = true)
+                invalidateTextCache()
+                possiblyHasSelection = false
+                appendPendingBackspaceUndo(selected, isWordHold = false)
+                emitHaptic(0.55f)
+                return true
+            }
+            possiblyHasSelection = false
+        }
+
+        val before = getCachedTextBeforeCursor(16)
+        if (before.isEmpty()) return false
+        val charCount = lastGraphemeLength(before)
+        val deleted = before.takeLast(charCount)
+        bridge.deleteSurroundingTextFast(charCount, 0, checkSelection = false)
+        removeFromPrecedingCacheTail(charCount)
+        appendPendingBackspaceUndo(deleted, isWordHold = false)
+        emitHaptic(0.45f)
+        return true
+    }
+
+    private fun deletePrecedingWordDeferred() {
         val before = getCachedTextBeforeCursor(128)
         if (before.isEmpty()) return
         val len = computeLastNWordsCharLength(before, 1)
         if (len <= 0) return
         val deleted = before.takeLast(len)
         bridge.highlightDeletedPreview(true)
-        bridge.deleteSurroundingText(len, 0)
+        bridge.deleteSurroundingTextFast(len, 0, checkSelection = possiblyHasSelection)
         removeFromPrecedingCacheTail(len)
         possiblyHasSelection = false
-        pushToUndo(deleted)
-        triggerWordHighlight(deleted)
+        appendPendingBackspaceUndo(deleted, isWordHold = true)
         emitHaptic(1.15f)
-        syncAutoCapitalizationFromCache(autoCapEnabled)
+    }
+
+    private fun appendPendingBackspaceUndo(deleted: String, isWordHold: Boolean) {
+        if (deleted.isEmpty()) return
+        synchronized(backspaceSessionLock) {
+            if (isWordHold) {
+                didWordHoldDeleteInSession = true
+                lastHeldWordDeleted = deleted
+            } else {
+                didRepeatStepInSession = true
+            }
+            if (!undoEnabled) return
+            // Prepend because Backspace deletes right-to-left; Undo restores left-to-right cleanly
+            val available = MAX_BATCHED_UNDO_CHARS - pendingBackspaceUndo.length
+            if (available > 0) {
+                val slice = if (deleted.length <= available) deleted else deleted.takeLast(available)
+                pendingBackspaceUndo.insert(0, slice)
+            }
+        }
+    }
+
+    private fun finishPendingBackspaceRepeatSessionIfActive() {
+        val hadActiveRepeat = _isBackspaceRepeatingFlow.value || isBackspaceHoldActive
+        if (!hadActiveRepeat && !didHoldActionTrigger) return
+        backspaceHoldJob?.cancel()
+        backspaceHoldJob = null
+        isBackspaceHoldActive = false
+        didHoldActionTrigger = false
+        if (_isBackspaceRepeatingFlow.value) {
+            _isBackspaceRepeatingFlow.value = false
+        }
+        synchronized(backspaceSessionLock) {
+            didWordHoldDeleteInSession = false
+            didRepeatStepInSession = false
+            lastHeldWordDeleted = null
+        }
+        flushPendingBackspaceUndo()
+    }
+
+    private fun flushPendingBackspaceUndo() {
+        val batched = synchronized(backspaceSessionLock) {
+            if (pendingBackspaceUndo.isEmpty()) {
+                ""
+            } else {
+                val text = pendingBackspaceUndo.toString()
+                pendingBackspaceUndo.setLength(0)
+                text
+            }
+        }
+        if (batched.isNotEmpty()) {
+            pushToUndo(batched)
+        }
     }
 
     private fun emitHaptic(keyMultiplier: Float) {
@@ -554,10 +1956,22 @@ class KetomKeyboardController(
         if (!autoCapEnabled) return
         if (_state.value.shiftMode == ShiftMode.CAPS_LOCK) return
 
-        val before = getCachedTextBeforeCursor(64)
-        val shouldCap = shouldAutoCapitalize(before)
-        _state.update {
-            it.copy(shiftMode = if (shouldCap) ShiftMode.SHIFT_ONCE else ShiftMode.LOWERCASE)
+        val shouldCapFromMemory = synchronized(cacheLock) {
+            val canServeFromMemory = isCacheValid && (
+                !cacheMayBeTruncated ||
+                    precedingTextCache.length >= 64 ||
+                    precedingTextCache.length >= MIN_CACHE_TAIL_REFILL
+                )
+            if (canServeFromMemory) {
+                shouldAutoCapitalizeSlice(precedingTextCache, precedingTextCache.length)
+            } else {
+                null
+            }
+        }
+        val shouldCap = shouldCapFromMemory ?: shouldAutoCapitalize(hydratePrecedingTextCacheFromBridge(64))
+        val nextShift = if (shouldCap) ShiftMode.SHIFT_ONCE else ShiftMode.LOWERCASE
+        if (_state.value.shiftMode != nextShift) {
+            updateUiState { it.copy(shiftMode = nextShift) }
         }
     }
 
@@ -617,7 +2031,7 @@ class KetomKeyboardController(
 
     private fun triggerWordHighlight(deleted: String) {
         highlightResetJob?.cancel()
-        _state.update {
+        updateUiState {
             it.copy(
                 isWordDeleteHighlight = true,
                 lastDeletedPreview = deleted.trim().ifEmpty { "space" }.take(18)
@@ -625,21 +2039,63 @@ class KetomKeyboardController(
         }
         highlightResetJob = scope.launch {
             delay(650L)
-            _state.update { it.copy(isWordDeleteHighlight = false) }
+            updateUiState { it.copy(isWordDeleteHighlight = false) }
         }
     }
 
     private fun pushToUndo(chunk: String) {
-        if (chunk.isEmpty()) return
+        if (!undoEnabled || chunk.isEmpty()) return
+        val now = clockMillis()
         val newSize = synchronized(undoLock) {
-            // Maintain max 50 undo entries / characters
+            if (isUndoExpiredLocked(now)) {
+                undoStack.clear()
+            }
+            // Maintain max 50 undo entries / chunks
             if (undoStack.size >= MAX_UNDO_ITEMS) {
                 undoStack.removeFirst()
             }
             undoStack.addLast(chunk)
+            lastUndoActivityMillis = now
+            scheduleUndoAutoClearLocked(now)
             undoStack.size
         }
-        _state.update { it.copy(undoBufferCount = newSize) }
+        updateUiState { it.copy(undoBufferCount = newSize) }
+    }
+
+    private fun isUndoExpiredLocked(nowMillis: Long): Boolean {
+        if (!undoEnabled) return false
+        val duration = undoAutoClearPolicy.durationMillis ?: return false
+        if (undoStack.isEmpty() || lastUndoActivityMillis <= 0L) return false
+        return (nowMillis - lastUndoActivityMillis) >= duration
+    }
+
+    private fun clearUndoStackLocked() {
+        undoStack.clear()
+        lastUndoActivityMillis = 0L
+        undoAutoClearJob?.cancel()
+        undoAutoClearJob = null
+    }
+
+    private fun scheduleUndoAutoClearLocked(nowMillis: Long) {
+        undoAutoClearJob?.cancel()
+        if (!undoEnabled) {
+            undoAutoClearJob = null
+            return
+        }
+        val duration = undoAutoClearPolicy.durationMillis ?: run {
+            undoAutoClearJob = null
+            return
+        }
+        if (undoStack.isEmpty()) {
+            undoAutoClearJob = null
+            return
+        }
+        val anchor = if (lastUndoActivityMillis > 0L) lastUndoActivityMillis else nowMillis
+        val remainingMs = (duration - (nowMillis - anchor)).coerceAtLeast(1L)
+        undoAutoClearJob = scope.launch {
+            delay(remainingMs)
+            checkUndoExpiration()
+        }
     }
 
     private fun applySnippetFilter(
@@ -655,19 +2111,203 @@ class KetomKeyboardController(
         }
     }
 
+    private fun clearTransientIncognitoClips() {
+        val now = clockMillis()
+        synchronized(clipDismissLock) {
+            latestSourceClips = latestSourceClips.filterNot { it.id < 0L }
+            val iterator = dismissedClipRecords.entries.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().value.isIncognitoTransient) {
+                    iterator.remove()
+                }
+            }
+            val remaining = _clipChips.value.filterNot { it.entity.id < 0L }
+            if (remaining.size != _clipChips.value.size) {
+                _clipChips.value = remaining
+            }
+            scheduleClipExpirationLocked(remaining.map { it.entity }, now)
+        }
+    }
+
+    private fun filterActiveClipsLocked(
+        clips: List<ClipboardEntity>,
+        nowMillis: Long
+    ): List<ClipboardEntity> {
+        pruneDismissedRecordsLocked(nowMillis)
+        if (clips.isEmpty()) return emptyList()
+        val result = ArrayList<ClipboardEntity>(minOf(clips.size, MAX_RECENT_CLIP_CHIPS))
+        for (clip in clips) {
+            if (!isClipSuppressedOrExpiredLocked(clip, nowMillis)) {
+                result.add(clip)
+            }
+        }
+        return result
+    }
+
+    private fun isClipSuppressedOrExpiredLocked(
+        clip: ClipboardEntity,
+        nowMillis: Long
+    ): Boolean {
+        val normalized = clip.content.trim()
+        if (normalized.isEmpty()) return true
+        if (isClipExpiredLocked(clip, nowMillis)) return true
+
+        val existingRecord = dismissedClipRecords[normalized] ?: return false
+        val normalizedHash = normalized.hashCode()
+        if (existingRecord.contentHash != normalizedHash || existingRecord.normalizedContent != normalized) {
+            return false
+        }
+        val clipTimestamp = maxOf(clip.updatedAtMillis, clip.createdAtMillis)
+        return if (clipTimestamp <= existingRecord.clipUpdatedAtMillis) {
+            // Identical or older version was already consumed/dismissed
+            true
+        } else {
+            // User explicitly copied text again later with a newer timestamp -> allow re-surfacing
+            dismissedClipRecords.remove(normalized)
+            false
+        }
+    }
+
+    private fun isClipExpiredLocked(clip: ClipboardEntity, nowMillis: Long): Boolean {
+        if (clip.isPinned) return false
+        val explicitExpiry = clip.expiresAtMillis
+        if (explicitExpiry != null && nowMillis >= explicitExpiry) return true
+        if (clipChipTtlMs <= 0L) return false
+        val clipTimestamp = maxOf(clip.updatedAtMillis, clip.createdAtMillis)
+        return clipTimestamp > 0L && (nowMillis - clipTimestamp) >= clipChipTtlMs
+    }
+
+    private fun recordClipDismissedLocked(clip: ClipboardEntity, nowMillis: Long) {
+        pruneDismissedRecordsLocked(nowMillis)
+        val normalized = clip.content.trim()
+        if (normalized.isEmpty()) return
+        dismissedClipRecords[normalized] = DismissedClipRecord(
+            contentHash = normalized.hashCode(),
+            normalizedContent = normalized,
+            clipUpdatedAtMillis = maxOf(clip.updatedAtMillis, clip.createdAtMillis),
+            dismissedAtMillis = nowMillis,
+            isIncognitoTransient = clip.id < 0L
+        )
+        while (dismissedClipRecords.size > MAX_DISMISSED_CLIP_RECORDS) {
+            val oldestKey = dismissedClipRecords.keys.firstOrNull() ?: break
+            dismissedClipRecords.remove(oldestKey)
+        }
+    }
+
+    private fun pruneDismissedRecordsLocked(nowMillis: Long) {
+        if (dismissedClipRecords.isEmpty()) return
+        val iterator = dismissedClipRecords.entries.iterator()
+        while (iterator.hasNext()) {
+            val age = nowMillis - iterator.next().value.dismissedAtMillis
+            if (age >= DISMISSED_CLIP_MEMORY_MS) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun scheduleClipExpirationLocked(
+        activeClips: List<ClipboardEntity>,
+        nowMillis: Long
+    ) {
+        clipExpirationJob?.cancel()
+        if (clipChipTtlMs <= 0L || activeClips.isEmpty()) {
+            clipExpirationJob = null
+            return
+        }
+        var earliestExpiry = Long.MAX_VALUE
+        for (clip in activeClips) {
+            if (clip.isPinned) continue
+            val clipTimestamp = maxOf(clip.updatedAtMillis, clip.createdAtMillis)
+            if (clipTimestamp > 0L) {
+                val ttlExpiry = clipTimestamp + clipChipTtlMs
+                if (ttlExpiry < earliestExpiry) earliestExpiry = ttlExpiry
+            }
+            val explicitExpiry = clip.expiresAtMillis
+            if (explicitExpiry != null && explicitExpiry < earliestExpiry) {
+                earliestExpiry = explicitExpiry
+            }
+        }
+        if (earliestExpiry == Long.MAX_VALUE) {
+            clipExpirationJob = null
+            return
+        }
+        val remainingMs = (earliestExpiry - nowMillis).coerceAtLeast(1L)
+        clipExpirationJob = scope.launch {
+            delay(remainingMs)
+            pruneExpiredClipChips()
+        }
+    }
+
+    private fun matchesClip(a: ClipboardEntity, b: ClipboardEntity): Boolean {
+        if (a.id != 0L && b.id != 0L && a.id == b.id) return true
+        val normA = a.content.trim()
+        val normB = b.content.trim()
+        return normA.hashCode() == normB.hashCode() && normA == normB
+    }
+
     companion object {
         const val MAX_UNDO_ITEMS = 50
         const val MAX_TEXT_CACHE_CHARS = 512
+        const val MAX_PREDICTIONS = 3
+        const val DEFAULT_CLIP_CHIP_TTL_MS = 5L * 60_000L
+        private const val PREDICTION_CONTEXT_CHARS = 192
+        private const val MAX_SWIPE_SELECT_CHARS = 180
+        private const val MAX_BATCHED_UNDO_CHARS = 2048
         private const val MIN_CACHE_TAIL_REFILL = 32
         private const val MAX_RECENT_CLIP_CHIPS = 10
+        private const val MAX_DISMISSED_CLIP_RECORDS = 64
+        private const val DISMISSED_CLIP_MEMORY_MS = 24L * 60L * 60_000L
+        private const val GLIDE_SCORING_INTERVAL_MS = 36L
 
-        fun shouldAutoCapitalize(textBeforeCursor: String): Boolean {
-            if (textBeforeCursor.isEmpty()) return true
-            if (textBeforeCursor.endsWith('\n')) return true
-            // Capitalize after full stop / exclamation / question mark followed by one or more spaces
-            val trimmedEnd = textBeforeCursor.dropLastWhile { it == ' ' }
-            if (trimmedEnd.length < textBeforeCursor.length) {
-                val lastNonSpace = trimmedEnd.lastOrNull()
+        private val breakIteratorThreadLocal = object : ThreadLocal<BreakIterator>() {
+            override fun initialValue(): BreakIterator = BreakIterator.getCharacterInstance()
+        }
+
+        private fun isFastSingleCodeUnitChar(ch: Char): Boolean {
+            val code = ch.code
+            return code in 0x0020..0x02FF && code != 0x00AD
+        }
+
+        fun computeLastNGraphemesLength(text: String, graphemeCount: Int): Pair<Int, Int> {
+            if (text.isEmpty() || graphemeCount <= 0) return 0 to 0
+            var idx = text.length
+            var fastCount = 0
+            while (fastCount < graphemeCount && idx > 0) {
+                if (isFastSingleCodeUnitChar(text[idx - 1])) {
+                    idx--
+                    fastCount++
+                } else {
+                    break
+                }
+            }
+            if (idx == 0 || fastCount == graphemeCount) {
+                return fastCount to (text.length - idx)
+            }
+
+            val iterator = breakIteratorThreadLocal.get() ?: BreakIterator.getCharacterInstance()
+            iterator.setText(text)
+            val end = iterator.last()
+            var start = end
+            var count = 0
+            while (count < graphemeCount) {
+                val prev = iterator.previous()
+                if (prev == BreakIterator.DONE) break
+                start = prev
+                count++
+            }
+            return count to (end - start)
+        }
+
+        fun shouldAutoCapitalizeSlice(text: CharSequence, endIndex: Int): Boolean {
+            val clampedEnd = endIndex.coerceIn(0, text.length)
+            if (clampedEnd == 0) return true
+            if (text[clampedEnd - 1] == '\n') return true
+            var idx = clampedEnd
+            while (idx > 0 && text[idx - 1] == ' ') {
+                idx--
+            }
+            if (idx < clampedEnd && idx > 0) {
+                val lastNonSpace = text[idx - 1]
                 if (lastNonSpace == '.' || lastNonSpace == '!' || lastNonSpace == '?') {
                     return true
                 }
@@ -675,9 +2315,15 @@ class KetomKeyboardController(
             return false
         }
 
+        fun shouldAutoCapitalize(textBeforeCursor: String): Boolean {
+            return shouldAutoCapitalizeSlice(textBeforeCursor, textBeforeCursor.length)
+        }
+
         fun lastGraphemeLength(text: String): Int {
-            if (text.isEmpty()) return 0
-            val iterator = BreakIterator.getCharacterInstance()
+            val len = text.length
+            if (len == 0) return 0
+            if (isFastSingleCodeUnitChar(text[len - 1])) return 1
+            val iterator = breakIteratorThreadLocal.get() ?: BreakIterator.getCharacterInstance()
             iterator.setText(text)
             val end = iterator.last()
             val prev = iterator.previous()

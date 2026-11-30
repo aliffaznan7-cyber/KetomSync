@@ -11,10 +11,12 @@ import com.example.data.local.SnippetEntity
 import com.example.data.model.ClipboardCategory
 import com.example.data.model.FirestoreDevice
 import com.example.data.model.KeyboardLayoutMode
+import com.example.data.model.KeyboardThemeConfig
 import com.example.data.model.RetentionPolicy
 import com.example.data.model.SnippetCategory
 import com.example.data.model.ThemeMode
 import com.example.data.model.UiState
+import com.example.data.model.UndoAutoClearPolicy
 import com.example.data.remote.SyncRepository
 import com.example.data.util.LocalDeviceProfile
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -258,6 +260,46 @@ class KetomViewModel(
         viewModelScope.launch { settingsDataStore.setDynamicColorEnabled(enabled) }
     }
 
+    fun setCustomKeyboardBackgroundColor(argb: Int?) {
+        viewModelScope.launch { settingsDataStore.setCustomKeyboardBackgroundColor(argb) }
+    }
+
+    fun setCustomLetterKeyColor(argb: Int?) {
+        viewModelScope.launch { settingsDataStore.setCustomLetterKeyColor(argb) }
+    }
+
+    fun setCustomModifierKeyColor(argb: Int?) {
+        viewModelScope.launch { settingsDataStore.setCustomModifierKeyColor(argb) }
+    }
+
+    fun setCustomAccentColor(argb: Int?) {
+        viewModelScope.launch { settingsDataStore.setCustomAccentColor(argb) }
+    }
+
+    fun setKeyCornerRadiusDp(radiusDp: Float?) {
+        viewModelScope.launch { settingsDataStore.setKeyCornerRadiusDp(radiusDp) }
+    }
+
+    fun setShowKeyBorder(enabled: Boolean) {
+        viewModelScope.launch { settingsDataStore.setShowKeyBorder(enabled) }
+    }
+
+    fun setShowNumberHints(visible: Boolean) {
+        viewModelScope.launch { settingsDataStore.setShowNumberHints(visible) }
+    }
+
+    fun applyKeyboardThemePreset(config: KeyboardThemeConfig) {
+        viewModelScope.launch { settingsDataStore.applyKeyboardThemeConfig(config) }
+    }
+
+    fun resetKeyboardThemeToDefault() {
+        viewModelScope.launch { settingsDataStore.resetKeyboardThemeToDefault() }
+    }
+
+    fun setKeyTouchAnimationsEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsDataStore.setKeyTouchAnimationsEnabled(enabled) }
+    }
+
     fun setHapticEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsDataStore.setHapticEnabled(enabled) }
     }
@@ -311,10 +353,34 @@ class KetomViewModel(
         viewModelScope.launch { settingsDataStore.setFloatingOffset(offsetX, offsetY) }
     }
 
+    fun setPhoneKeyboardHeightScale(scale: Float) {
+        viewModelScope.launch { settingsDataStore.setPhoneKeyboardHeightScale(scale) }
+    }
+
+    fun setTabletKeyboardHeightScale(scale: Float) {
+        viewModelScope.launch { settingsDataStore.setTabletKeyboardHeightScale(scale) }
+    }
+
+    fun setKeyboardHeightScale(isTablet: Boolean, scale: Float) {
+        viewModelScope.launch { settingsDataStore.setKeyboardHeightScale(isTablet, scale) }
+    }
+
     fun setRetentionPolicy(policy: RetentionPolicy) {
         viewModelScope.launch {
             settingsDataStore.setRetentionPolicy(policy)
             coordinator.updateRetentionForAllUnpinned(policy)
+        }
+    }
+
+    fun setUndoEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.setUndoEnabled(enabled)
+        }
+    }
+
+    fun setUndoAutoClearPolicy(policy: UndoAutoClearPolicy) {
+        viewModelScope.launch {
+            settingsDataStore.setUndoAutoClearPolicy(policy)
         }
     }
 

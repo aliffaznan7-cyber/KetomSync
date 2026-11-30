@@ -107,7 +107,9 @@ class MainActivity : ComponentActivity() {
 
             KetomSyncTheme(
                 themeMode = settings.themeMode,
-                dynamicColor = settings.dynamicColorEnabled
+                dynamicColor = settings.dynamicColorEnabled,
+                customTheme = settings.keyboardTheme,
+                keyTouchAnimationsEnabled = settings.keyTouchAnimationsEnabled
             ) {
                 AppNavigation()
             }

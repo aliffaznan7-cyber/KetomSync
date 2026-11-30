@@ -3,11 +3,18 @@ package com.example.keyboard
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color as AndroidColor
+import android.graphics.Rect
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.view.View
+import android.view.ViewGroup
+import android.view.Window
 import android.view.inputmethod.EditorInfo
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.view.ViewCompat
@@ -43,6 +50,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class KetomSyncImeService :
@@ -67,18 +76,54 @@ class KetomSyncImeService :
     private lateinit var keyboardController: KetomKeyboardController
 
     private val currentSettings = MutableStateFlow(KetomSettings())
+    private val decorTopInsetPx = MutableStateFlow(0)
     private val decorBottomInsetPx = MutableStateFlow(0)
     private val decorLeftInsetPx = MutableStateFlow(0)
     private val decorRightInsetPx = MutableStateFlow(0)
+    private val floatingTouchableBoundsPx = Rect()
+    private var rootComposeView: ComposeView? = null
+    private var lastConfiguredFloatingMode: Boolean? = null
     private var cloudSyncJob: Job? = null
+    private var cachedClipboardManager: ClipboardManager? = null
+    private val clipboardLock = Any()
     private var lastCapturedClip: String? = null
+    private var lastCapturedClipTimestamp: Long = -1L
+    private var lastCapturedRealTimeMs: Long = 0L
 
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
-        val text = coordinator.readSystemClipboardText() ?: return@OnPrimaryClipChangedListener
-        if (text == lastCapturedClip) return@OnPrimaryClipChangedListener
-        lastCapturedClip = text
         val cfg = currentSettings.value
-        serviceScope.launch {
+        val cm = cachedClipboardManager
+        serviceScope.launch(Dispatchers.IO) {
+            val text = coordinator.readSystemClipboardText() ?: return@launch
+            val normalizedText = text.trim()
+            val clipTimestamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                cm?.primaryClipDescription?.timestamp ?: -1L
+            } else {
+                -1L
+            }
+            val nowElapsed = android.os.SystemClock.elapsedRealtime()
+            val isDuplicateCallback = synchronized(clipboardLock) {
+                val dup = normalizedText == lastCapturedClip && (
+                    (clipTimestamp > 0L && clipTimestamp == lastCapturedClipTimestamp) ||
+                        (clipTimestamp <= 0L && (nowElapsed - lastCapturedRealTimeMs) < 800L)
+                    )
+                if (!dup) {
+                    lastCapturedClip = normalizedText
+                    lastCapturedClipTimestamp = clipTimestamp
+                    lastCapturedRealTimeMs = nowElapsed
+                }
+                dup
+            }
+            if (isDuplicateCallback) return@launch
+
+            // Privacy-safe OTP fast-path: keep verification codes strictly in-memory (2-min TTL)
+            // and never persist them to Room SQLite or cloud Firestore.
+            val extractedOtp = OtpExtractor.extract(text)
+            if (extractedOtp != null) {
+                ProcessOtpBus.shared.publishOtp(code = extractedOtp, source = OtpSource.CLIPBOARD)
+                return@launch
+            }
+
             coordinator.recordCapturedText(
                 rawText = text,
                 retentionPolicy = cfg.retentionPolicy,
@@ -112,6 +157,24 @@ class KetomSyncImeService :
         )
         haptics = HapticFeedbackHelper(applicationContext)
 
+        val dictionary = UserDictionary(
+            persistence = FileUserDictionaryPersistence(java.io.File(filesDir, "ketom_user_dictionary.dat")),
+            ioDispatcher = Dispatchers.IO,
+            lexiconLoader = AssetLexiconLoader(applicationContext)
+        )
+        val predictionEngine = PredictionEngine(
+            dictionary = dictionary,
+            computeDispatcher = Dispatchers.Default
+        )
+        val glideTypingEngine = GlideTypingEngine(
+            dictionary = dictionary,
+            computeDispatcher = Dispatchers.Default
+        )
+        val emojiStore = RecentEmojiStore(
+            persistence = FileEmojiPersistence(java.io.File(filesDir, "ketom_recent_emojis.dat")),
+            ioDispatcher = Dispatchers.IO
+        )
+
         val bridge = AndroidInputConnectionBridge(
             inputConnectionProvider = { currentInputConnection },
             editorInfoProvider = { currentInputEditorInfo }
@@ -119,32 +182,58 @@ class KetomSyncImeService :
         keyboardController = KetomKeyboardController(
             bridge = bridge,
             scope = serviceScope,
-            hapticHelper = haptics
+            hapticHelper = haptics,
+            predictionEngine = predictionEngine,
+            recentEmojiStore = emojiStore,
+            glideTypingEngine = glideTypingEngine,
+            initialUndoEnabled = currentSettings.value.undoEnabled,
+            initialPhoneHeightScale = currentSettings.value.phoneKeyboardHeightScale,
+            initialTabletHeightScale = currentSettings.value.tabletKeyboardHeightScale,
+            initialThemeConfig = currentSettings.value.keyboardTheme,
+            initialKeyTouchAnimationsEnabled = currentSettings.value.keyTouchAnimationsEnabled
         )
+        keyboardController.loadAdaptiveStoresAsync(currentSettings.value.autoCapitalize)
 
-        serviceScope.launch {
+        serviceScope.launch(Dispatchers.IO) {
             coordinator.ensureStarterSnippetsSeeded()
         }
         serviceScope.launch {
             settingsDataStore.settingsFlow.collectLatest { settings ->
                 currentSettings.value = settings
+                keyboardController.setIncognitoMode(settings.incognitoMode)
+                keyboardController.setUndoEnabled(settings.undoEnabled)
+                keyboardController.setUndoAutoClearPolicy(settings.undoAutoClearPolicy)
+                keyboardController.setPhoneHeightScale(settings.phoneKeyboardHeightScale)
+                keyboardController.setTabletHeightScale(settings.tabletKeyboardHeightScale)
+                keyboardController.setThemeConfig(settings.keyboardTheme)
+                keyboardController.setKeyTouchAnimationsEnabled(settings.keyTouchAnimationsEnabled)
                 keyboardController.updateHapticConfig(
                     enabled = settings.hapticEnabled,
                     intensity = settings.hapticStrength,
                     durationMs = settings.hapticDurationMs
                 )
+                val isFloating = settings.keyboardLayoutMode == KeyboardLayoutMode.FLOATING
+                if (lastConfiguredFloatingMode != isFloating) {
+                    if (!isFloating) {
+                        floatingTouchableBoundsPx.setEmpty()
+                    }
+                    window?.window?.let { win ->
+                        applyFloatingWindowLayout(win, isFloating)
+                        win.decorView.requestLayout()
+                    }
+                }
             }
         }
 
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.addPrimaryClipChangedListener(clipboardListener)
+        cachedClipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cachedClipboardManager?.addPrimaryClipChangedListener(clipboardListener)
         Firebase.auth.addAuthStateListener(authListener)
     }
 
     private fun startCloudObservers() {
         cloudSyncJob?.cancel()
         if (Firebase.auth.currentUser == null) return
-        cloudSyncJob = serviceScope.launch {
+        cloudSyncJob = serviceScope.launch(Dispatchers.IO) {
             launch {
                 try {
                     syncRepository.observeClipboardEntries().collectLatest { remote ->
@@ -186,8 +275,13 @@ class KetomSyncImeService :
                     WindowInsetsCompat.Type.captionBar() or
                     WindowInsetsCompat.Type.mandatorySystemGestures() or
                     WindowInsetsCompat.Type.displayCutout()
+                val topTypes = WindowInsetsCompat.Type.statusBars() or
+                    WindowInsetsCompat.Type.displayCutout()
                 val insets = windowInsets.getInsetsIgnoringVisibility(insetTypes)
                 val visibleInsets = windowInsets.getInsets(insetTypes)
+                val topInsets = windowInsets.getInsetsIgnoringVisibility(topTypes)
+                val topVisible = windowInsets.getInsets(topTypes)
+                decorTopInsetPx.value = maxOf(topInsets.top, topVisible.top)
                 decorBottomInsetPx.value = maxOf(insets.bottom, visibleInsets.bottom)
                 decorLeftInsetPx.value = maxOf(insets.left, visibleInsets.left)
                 decorRightInsetPx.value = maxOf(insets.right, visibleInsets.right)
@@ -196,91 +290,249 @@ class KetomSyncImeService :
             ViewCompat.requestApplyInsets(decor)
         }
 
-        return ComposeView(this).apply {
+        val initialIsFloating = currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.FLOATING
+        val composeView = ComposeView(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                if (initialIsFloating) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT
+            )
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
-                val settings by settingsDataStore.settingsFlow.collectAsStateWithLifecycle(initialValue = KetomSettings())
-                val clips by coordinator.observeEffectiveClips(
-                    kotlinx.coroutines.flow.flowOf(settings.incognitoMode)
-                ).collectAsStateWithLifecycle(initialValue = emptyList())
-                val snippets by coordinator.observeLocalSnippets()
-                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val settings by currentSettings.collectAsStateWithLifecycle()
+                val incognitoFlow = remember(currentSettings) {
+                    currentSettings.map { it.incognitoMode }.distinctUntilChanged()
+                }
+
+                val clipsFlow = remember(coordinator) {
+                    coordinator.observeEffectiveClips(incognitoFlow)
+                }
+                val clips by clipsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+                val snippetsFlow = remember(coordinator) {
+                    coordinator.observeLocalSnippets()
+                }
+                val snippets by snippetsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+                val topInsetPx by decorTopInsetPx.collectAsStateWithLifecycle()
                 val bottomInsetPx by decorBottomInsetPx.collectAsStateWithLifecycle()
                 val leftInsetPx by decorLeftInsetPx.collectAsStateWithLifecycle()
                 val rightInsetPx by decorRightInsetPx.collectAsStateWithLifecycle()
+                val isFloatingMode = settings.keyboardLayoutMode == KeyboardLayoutMode.FLOATING
+
+                val onToggleIncognitoStable = remember(coordinator, keyboardController, settingsDataStore) {
+                    {
+                        val next = !currentSettings.value.incognitoMode
+                        serviceScope.launch(Dispatchers.IO) {
+                            settingsDataStore.setIncognitoMode(next)
+                            if (!next) {
+                                coordinator.clearIncognitoSession()
+                                keyboardController.dismissOtp()
+                                synchronized(clipboardLock) {
+                                    lastCapturedClip = null
+                                    lastCapturedClipTimestamp = -1L
+                                }
+                            }
+                        }
+                        Unit
+                    }
+                }
+                val onCycleLayoutModeStable = remember(settingsDataStore) {
+                    {
+                        val next = when (currentSettings.value.keyboardLayoutMode) {
+                            KeyboardLayoutMode.STANDARD -> KeyboardLayoutMode.ONE_HANDED_RIGHT
+                            KeyboardLayoutMode.ONE_HANDED_RIGHT -> KeyboardLayoutMode.ONE_HANDED_LEFT
+                            KeyboardLayoutMode.ONE_HANDED_LEFT -> KeyboardLayoutMode.FLOATING
+                            KeyboardLayoutMode.FLOATING -> KeyboardLayoutMode.STANDARD
+                        }
+                        serviceScope.launch(Dispatchers.IO) { settingsDataStore.setKeyboardLayoutMode(next) }
+                        Unit
+                    }
+                }
+                val onFlipOneHandedSideStable = remember(settingsDataStore) {
+                    {
+                        val next = if (currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.ONE_HANDED_RIGHT) {
+                            KeyboardLayoutMode.ONE_HANDED_LEFT
+                        } else {
+                            KeyboardLayoutMode.ONE_HANDED_RIGHT
+                        }
+                        serviceScope.launch(Dispatchers.IO) { settingsDataStore.setKeyboardLayoutMode(next) }
+                        Unit
+                    }
+                }
+                val onUpdateFloatingSizeStable = remember(settingsDataStore) {
+                    { w: Float, h: Float ->
+                        serviceScope.launch(Dispatchers.IO) { settingsDataStore.setFloatingDimensions(w, h) }
+                        Unit
+                    }
+                }
+                val onUpdateFloatingOffsetStable = remember(settingsDataStore) {
+                    { x: Float, y: Float ->
+                        serviceScope.launch(Dispatchers.IO) { settingsDataStore.setFloatingOffset(x, y) }
+                        Unit
+                    }
+                }
+                val onSelectUndoPolicyStable = remember(settingsDataStore) {
+                    { policy: com.example.data.model.UndoAutoClearPolicy ->
+                        serviceScope.launch(Dispatchers.IO) { settingsDataStore.setUndoAutoClearPolicy(policy) }
+                        Unit
+                    }
+                }
+                val onToggleUndoEnabledStable = remember(settingsDataStore) {
+                    { enabled: Boolean ->
+                        serviceScope.launch(Dispatchers.IO) { settingsDataStore.setUndoEnabled(enabled) }
+                        Unit
+                    }
+                }
+                val onUpdateHeightScaleStable = remember(settingsDataStore) {
+                    { isTablet: Boolean, scale: Float ->
+                        serviceScope.launch(Dispatchers.IO) {
+                            settingsDataStore.setKeyboardHeightScale(isTablet, scale)
+                        }
+                        Unit
+                    }
+                }
+
+                val onFloatingBoundsChangedStable = remember {
+                    { bounds: Rect ->
+                        if (floatingTouchableBoundsPx != bounds) {
+                            floatingTouchableBoundsPx.set(bounds)
+                            if (currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.FLOATING &&
+                                isInputViewShown
+                            ) {
+                                window?.window?.decorView?.requestLayout()
+                            }
+                        }
+                    }
+                }
 
                 KetomSyncTheme(
                     themeMode = settings.themeMode,
-                    dynamicColor = settings.dynamicColorEnabled
+                    dynamicColor = settings.dynamicColorEnabled,
+                    customTheme = settings.keyboardTheme,
+                    keyTouchAnimationsEnabled = settings.keyTouchAnimationsEnabled
                 ) {
                     KetomKeyboardDeck(
                         controller = keyboardController,
                         settings = settings,
                         recentClips = clips,
                         snippets = snippets,
-                        onToggleIncognito = {
-                            val next = !settings.incognitoMode
-                            serviceScope.launch {
-                                settingsDataStore.setIncognitoMode(next)
-                                if (!next) coordinator.clearIncognitoSession()
-                            }
-                        },
-                        onCycleLayoutMode = {
-                            val next = when (settings.keyboardLayoutMode) {
-                                KeyboardLayoutMode.STANDARD -> KeyboardLayoutMode.ONE_HANDED_RIGHT
-                                KeyboardLayoutMode.ONE_HANDED_RIGHT -> KeyboardLayoutMode.ONE_HANDED_LEFT
-                                KeyboardLayoutMode.ONE_HANDED_LEFT -> KeyboardLayoutMode.FLOATING
-                                KeyboardLayoutMode.FLOATING -> KeyboardLayoutMode.STANDARD
-                            }
-                            serviceScope.launch { settingsDataStore.setKeyboardLayoutMode(next) }
-                        },
-                        onFlipOneHandedSide = {
-                            val next = if (settings.keyboardLayoutMode == KeyboardLayoutMode.ONE_HANDED_RIGHT) {
-                                KeyboardLayoutMode.ONE_HANDED_LEFT
-                            } else {
-                                KeyboardLayoutMode.ONE_HANDED_RIGHT
-                            }
-                            serviceScope.launch { settingsDataStore.setKeyboardLayoutMode(next) }
-                        },
-                        onUpdateFloatingSize = { w, h ->
-                            serviceScope.launch { settingsDataStore.setFloatingDimensions(w, h) }
-                        },
-                        onUpdateFloatingOffset = { x, y ->
-                            serviceScope.launch { settingsDataStore.setFloatingOffset(x, y) }
-                        },
+                        onToggleIncognito = onToggleIncognitoStable,
+                        onCycleLayoutMode = onCycleLayoutModeStable,
+                        onFlipOneHandedSide = onFlipOneHandedSideStable,
+                        onUpdateFloatingSize = onUpdateFloatingSizeStable,
+                        onUpdateFloatingOffset = onUpdateFloatingOffsetStable,
+                        modifier = if (isFloatingMode) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                        onSelectUndoAutoClearPolicy = onSelectUndoPolicyStable,
+                        onToggleUndoEnabled = onToggleUndoEnabledStable,
+                        onUpdateKeyboardHeightScale = onUpdateHeightScaleStable,
                         applyNavigationInsets = true,
                         decorBottomInsetPx = bottomInsetPx,
                         decorLeftInsetPx = leftInsetPx,
-                        decorRightInsetPx = rightInsetPx
+                        decorRightInsetPx = rightInsetPx,
+                        decorTopInsetPx = topInsetPx,
+                        onFloatingTouchableBoundsChanged = onFloatingBoundsChangedStable
                     )
                 }
+            }
+        }
+        rootComposeView = composeView
+        window?.window?.let { applyFloatingWindowLayout(it, initialIsFloating) }
+        return composeView
+    }
+
+    private fun applyFloatingWindowLayout(win: Window, isFloating: Boolean) {
+        val targetHeight = if (isFloating) {
+            ViewGroup.LayoutParams.MATCH_PARENT
+        } else {
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        }
+        win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, targetHeight)
+
+        val decor = win.decorView
+        val inputArea = decor.findViewById<View>(android.R.id.inputArea)
+        inputArea?.layoutParams?.let { lp ->
+            if (lp.height != targetHeight) {
+                lp.height = targetHeight
+                inputArea.layoutParams = lp
+            }
+        }
+        rootComposeView?.let { cv ->
+            cv.layoutParams?.let { lp ->
+                if (lp.height != targetHeight) {
+                    lp.height = targetHeight
+                    cv.layoutParams = lp
+                }
+            }
+        }
+        lastConfiguredFloatingMode = isFloating
+    }
+
+    override fun onEvaluateFullscreenMode(): Boolean {
+        if (currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.FLOATING) {
+            return false
+        }
+        return super.onEvaluateFullscreenMode()
+    }
+
+    override fun onConfigureWindow(win: Window, isFullscreen: Boolean, isKeyboardOpen: Boolean) {
+        super.onConfigureWindow(win, isFullscreen, isKeyboardOpen)
+        val isFloating = currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.FLOATING && !isFullscreen
+        applyFloatingWindowLayout(win, isFloating)
+    }
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        if (currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.FLOATING && isInputViewShown) {
+            val decorHeight = window?.window?.decorView?.height ?: 0
+            if (decorHeight > 0) {
+                outInsets.contentTopInsets = decorHeight
+                outInsets.visibleTopInsets = decorHeight
+            }
+            if (!floatingTouchableBoundsPx.isEmpty) {
+                outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+                outInsets.touchableRegion.set(floatingTouchableBoundsPx)
             }
         }
     }
 
     override fun onStartInputView(editorInfo: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(editorInfo, restarting)
-        window?.window?.decorView?.let { ViewCompat.requestApplyInsets(it) }
+        window?.window?.let { win ->
+            val isFloating = currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.FLOATING
+            applyFloatingWindowLayout(win, isFloating)
+            ViewCompat.requestApplyInsets(win.decorView)
+        }
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
-        keyboardController.syncAutoCapitalization(currentSettings.value.autoCapitalize)
+        keyboardController.onImeShown(currentSettings.value.autoCapitalize)
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-        if (currentSettings.value.incognitoMode) {
+        val isIncognito = currentSettings.value.incognitoMode
+        keyboardController.onImeFinished(isIncognito = isIncognito)
+        if (isIncognito) {
             coordinator.clearIncognitoSession()
+            keyboardController.dismissOtp()
+            keyboardController.invalidateTextCache()
+            synchronized(clipboardLock) {
+                lastCapturedClip = null
+                lastCapturedClipTimestamp = -1L
+            }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.removePrimaryClipChangedListener(clipboardListener)
+        cachedClipboardManager?.removePrimaryClipChangedListener(clipboardListener)
+        cachedClipboardManager = null
+        rootComposeView = null
+        floatingTouchableBoundsPx.setEmpty()
         Firebase.auth.removeAuthStateListener(authListener)
         cloudSyncJob?.cancel()
+        if (::keyboardController.isInitialized) {
+            keyboardController.destroy()
+        }
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         store.clear()
         serviceScope.cancel()

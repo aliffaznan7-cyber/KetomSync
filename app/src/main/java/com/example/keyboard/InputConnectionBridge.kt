@@ -2,6 +2,7 @@ package com.example.keyboard
 
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 
 interface InputConnectionBridge {
@@ -12,7 +13,15 @@ interface InputConnectionBridge {
     fun setSelectionOffsets(beforeCursorLength: Int, selectionCharCount: Int)
     fun clearSelectionToEnd()
     fun deleteSurroundingText(beforeLength: Int, afterLength: Int)
+    fun deleteSurroundingTextFast(beforeLength: Int, afterLength: Int, checkSelection: Boolean) {
+        deleteSurroundingText(beforeLength, afterLength)
+    }
+    fun replaceTextBeforeCursor(deleteLength: Int, newText: String)
     fun moveCursorBy(deltaChars: Int): Boolean
+    fun beginCursorMoveSession() {}
+    fun endCursorMoveSession() {}
+    fun beginSelectionSwipeSession() {}
+    fun endSelectionSwipeSession() {}
     fun performEnterAction()
     fun highlightDeletedPreview(active: Boolean)
 }
@@ -24,11 +33,21 @@ class AndroidInputConnectionBridge(
 
     private var currentTextLengthBeforeCursorSnapshot: Int = 0
 
+    // Reused zero-allocation request object for ExtractedText queries
+    private val extractedRequest = ExtractedTextRequest()
+
+    // Cached session offsets to eliminate repeated getExtractedText IPC during drags/swipes
+    private var cursorSessionActive: Boolean = false
+    private var cachedCursorPos: Int = -1
+    private var cachedCursorTextLen: Int = Int.MAX_VALUE
+
+    private var swipeSessionActive: Boolean = false
+    private var cachedSwipeAnchorPos: Int = -1
+
     override fun commitText(text: String) {
         val ic = inputConnectionProvider() ?: return
-        ic.beginBatchEdit()
+        // Single commitText is atomic in Android InputConnection; skip extra begin/endBatchEdit IPC
         ic.commitText(text, 1)
-        ic.endBatchEdit()
     }
 
     override fun getTextBeforeCursor(length: Int): String {
@@ -46,15 +65,43 @@ class AndroidInputConnectionBridge(
         return ic.getSelectedText(0)?.toString()
     }
 
+    override fun beginSelectionSwipeSession() {
+        swipeSessionActive = true
+        cachedSwipeAnchorPos = -1
+    }
+
+    override fun endSelectionSwipeSession() {
+        swipeSessionActive = false
+        cachedSwipeAnchorPos = -1
+    }
+
     override fun setSelectionOffsets(beforeCursorLength: Int, selectionCharCount: Int) {
         val ic = inputConnectionProvider() ?: return
-        val extracted = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
-        if (extracted != null) {
-            val end = extracted.selectionEnd.coerceAtLeast(0)
-            val start = (end - selectionCharCount).coerceAtLeast(0)
-            ic.setSelection(start, end)
+        val cursorPos = if (swipeSessionActive && cachedSwipeAnchorPos >= 0) {
+            cachedSwipeAnchorPos
+        } else {
+            val extracted = ic.getExtractedText(extractedRequest, 0)
+            if (extracted != null) {
+                val pos = maxOf(extracted.selectionStart, extracted.selectionEnd).coerceAtLeast(0)
+                if (swipeSessionActive) {
+                    cachedSwipeAnchorPos = pos
+                }
+                pos
+            } else {
+                -1
+            }
+        }
+
+        if (cursorPos >= 0) {
+            val start = (cursorPos - selectionCharCount.coerceAtLeast(0)).coerceAtLeast(0)
+            ic.setSelection(start, cursorPos)
         } else {
             // Fallback using composing region highlight if ExtractedText isn't supported
+            if (selectionCharCount <= 0) {
+                ic.finishComposingText()
+                currentTextLengthBeforeCursorSnapshot = 0
+                return
+            }
             val before = ic.getTextBeforeCursor(beforeCursorLength.coerceAtLeast(selectionCharCount), 0) ?: return
             val safeCount = selectionCharCount.coerceAtMost(before.length)
             currentTextLengthBeforeCursorSnapshot = safeCount
@@ -66,18 +113,35 @@ class AndroidInputConnectionBridge(
 
     override fun clearSelectionToEnd() {
         val ic = inputConnectionProvider() ?: return
-        val extracted = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
-        if (extracted != null) {
-            val end = extracted.selectionEnd.coerceAtLeast(0)
-            ic.setSelection(end, end)
+        if (swipeSessionActive && cachedSwipeAnchorPos >= 0) {
+            ic.setSelection(cachedSwipeAnchorPos, cachedSwipeAnchorPos)
         } else {
-            ic.finishComposingText()
+            val extracted = ic.getExtractedText(extractedRequest, 0)
+            if (extracted != null) {
+                val end = extracted.selectionEnd.coerceAtLeast(0)
+                ic.setSelection(end, end)
+            } else {
+                ic.finishComposingText()
+            }
         }
         currentTextLengthBeforeCursorSnapshot = 0
     }
 
     override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) {
+        deleteSurroundingTextFast(beforeLength, afterLength, checkSelection = true)
+    }
+
+    override fun deleteSurroundingTextFast(
+        beforeLength: Int,
+        afterLength: Int,
+        checkSelection: Boolean
+    ) {
         val ic = inputConnectionProvider() ?: return
+        if (!checkSelection) {
+            // Fast path when controller already knows no selection exists: 1 Binder call instead of 4
+            ic.deleteSurroundingText(beforeLength, afterLength)
+            return
+        }
         ic.beginBatchEdit()
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty() && beforeLength > 0 && afterLength == 0) {
@@ -88,16 +152,63 @@ class AndroidInputConnectionBridge(
         ic.endBatchEdit()
     }
 
+    override fun replaceTextBeforeCursor(deleteLength: Int, newText: String) {
+        val ic = inputConnectionProvider() ?: return
+        if (deleteLength <= 0) {
+            ic.commitText(newText, 1)
+            return
+        }
+        ic.beginBatchEdit()
+        ic.deleteSurroundingText(deleteLength, 0)
+        ic.commitText(newText, 1)
+        ic.endBatchEdit()
+    }
+
+    override fun beginCursorMoveSession() {
+        cursorSessionActive = true
+        cachedCursorPos = -1
+        cachedCursorTextLen = Int.MAX_VALUE
+        val ic = inputConnectionProvider() ?: return
+        val extracted = ic.getExtractedText(extractedRequest, 0)
+        if (extracted != null) {
+            cachedCursorPos = extracted.selectionEnd.coerceAtLeast(0)
+            cachedCursorTextLen = extracted.text?.length ?: Int.MAX_VALUE
+        }
+    }
+
+    override fun endCursorMoveSession() {
+        cursorSessionActive = false
+        cachedCursorPos = -1
+        cachedCursorTextLen = Int.MAX_VALUE
+    }
+
     override fun moveCursorBy(deltaChars: Int): Boolean {
         if (deltaChars == 0) return false
         val ic = inputConnectionProvider() ?: return false
-        val extracted = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
+        if (cursorSessionActive && cachedCursorPos >= 0) {
+            val target = (cachedCursorPos + deltaChars).coerceIn(0, cachedCursorTextLen)
+            if (target == cachedCursorPos) return false
+            val moved = ic.setSelection(target, target)
+            if (moved) {
+                cachedCursorPos = target
+            }
+            return moved
+        }
+        val extracted = ic.getExtractedText(extractedRequest, 0)
         if (extracted != null) {
             val currentPos = extracted.selectionEnd.coerceAtLeast(0)
             val textLen = extracted.text?.length ?: Int.MAX_VALUE
             val target = (currentPos + deltaChars).coerceIn(0, textLen)
+            if (cursorSessionActive) {
+                cachedCursorPos = currentPos
+                cachedCursorTextLen = textLen
+            }
             if (target == currentPos) return false
-            return ic.setSelection(target, target)
+            val moved = ic.setSelection(target, target)
+            if (moved && cursorSessionActive) {
+                cachedCursorPos = target
+            }
+            return moved
         }
         // Fallback via DPAD key events
         val keyCode = if (deltaChars < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT

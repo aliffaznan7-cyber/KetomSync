@@ -94,6 +94,20 @@ class SandboxEditorBridge(
         }
     }
 
+    override fun replaceTextBeforeCursor(deleteLength: Int, newText: String) {
+        _fieldValue.update { current ->
+            val min = minOf(current.selection.start, current.selection.end).coerceIn(0, current.text.length)
+            val max = maxOf(current.selection.start, current.selection.end).coerceIn(0, current.text.length)
+            val delStart = (min - deleteLength.coerceAtLeast(0)).coerceAtLeast(0)
+            val updated = buildString {
+                append(current.text.substring(0, delStart))
+                append(newText)
+                append(current.text.substring(max))
+            }
+            TextFieldValue(text = updated, selection = TextRange(delStart + newText.length))
+        }
+    }
+
     override fun moveCursorBy(deltaChars: Int): Boolean {
         val current = _fieldValue.value
         val pos = current.selection.end.coerceIn(0, current.text.length)
