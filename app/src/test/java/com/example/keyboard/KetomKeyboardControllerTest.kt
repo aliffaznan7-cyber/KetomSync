@@ -22,7 +22,7 @@ class KetomKeyboardControllerTest {
     fun tapBackspace_deletesSingleUnicodeGraphemeAndRestoresViaUndo() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val bridge = SandboxEditorBridge("Hello 👋")
-        val controller = KetomKeyboardController(bridge, scope)
+        val controller = KetomKeyboardController(bridge, scope, mainDispatcherOverride = Dispatchers.Unconfined)
 
         // Tap backspace once should remove the multi-codeunit emoji 👋
         controller.onBackspacePressDown(autoCapEnabled = true)
@@ -41,7 +41,7 @@ class KetomKeyboardControllerTest {
     fun undoBuffer_capsAtFiftyEntries() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val bridge = SandboxEditorBridge("a".repeat(60))
-        val controller = KetomKeyboardController(bridge, scope)
+        val controller = KetomKeyboardController(bridge, scope, mainDispatcherOverride = Dispatchers.Unconfined)
 
         repeat(55) {
             controller.onBackspacePressDown(autoCapEnabled = false)
@@ -56,7 +56,7 @@ class KetomKeyboardControllerTest {
     fun holdBackspace_deletesPrecedingWordWithHighlight() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val bridge = SandboxEditorBridge("KetomSync keyboard ")
-        val controller = KetomKeyboardController(bridge, scope)
+        val controller = KetomKeyboardController(bridge, scope, mainDispatcherOverride = Dispatchers.Unconfined)
 
         controller.onBackspacePressDown(autoCapEnabled = true)
         delay(440L) // within 300-600ms window
@@ -71,7 +71,7 @@ class KetomKeyboardControllerTest {
     fun swipeLeftFromBackspace_selectsCharsBidirectionallyAndCommitsOnRelease() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val bridge = SandboxEditorBridge("saya suka")
-        val controller = KetomKeyboardController(bridge, scope)
+        val controller = KetomKeyboardController(bridge, scope, mainDispatcherOverride = Dispatchers.Unconfined)
 
         controller.onBackspacePressDown(autoCapEnabled = false)
         // Swipe left 2 characters (stepWidth = 12f -> -26f selects "ka")
@@ -108,7 +108,7 @@ class KetomKeyboardControllerTest {
     fun spacebarCursorStep_movesCursorAccurately() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val bridge = SandboxEditorBridge("abcdef")
-        val controller = KetomKeyboardController(bridge, scope)
+        val controller = KetomKeyboardController(bridge, scope, mainDispatcherOverride = Dispatchers.Unconfined)
 
         controller.onSpacebarDragStart()
         controller.onSpacebarCursorStep(-2)
@@ -159,7 +159,8 @@ class KetomKeyboardControllerTest {
             bridge = countingBridge,
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         // Single initial hydration on focus
@@ -199,7 +200,8 @@ class KetomKeyboardControllerTest {
             bridge = bridge,
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         val snippets = listOf(
@@ -270,7 +272,8 @@ class KetomKeyboardControllerTest {
             scope = scope,
             onHapticTick = { emittedIntensities.add(it) },
             computeDispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller.bindHapticSettings(settingsFlow)
 
@@ -304,7 +307,8 @@ class KetomKeyboardControllerTest {
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
-            predictionEngine = engine
+            predictionEngine = engine,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller.syncAutoCapitalization(autoCapEnabled = false)
 
@@ -352,7 +356,8 @@ class KetomKeyboardControllerTest {
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
-            recentEmojiStore = emojiStore
+            recentEmojiStore = emojiStore,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller.syncAutoCapitalization(autoCapEnabled = false)
 
@@ -401,7 +406,8 @@ class KetomKeyboardControllerTest {
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
             predictionEngine = PredictionEngine(dict, Dispatchers.Unconfined),
-            otpSessionStore = otpStore
+            otpSessionStore = otpStore,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         val code = controller.publishOtpCandidate(
@@ -442,7 +448,8 @@ class KetomKeyboardControllerTest {
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
-            clockMillis = { fakeNow }
+            clockMillis = { fakeNow },
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         // Default is 5 minutes
@@ -499,7 +506,8 @@ class KetomKeyboardControllerTest {
             bridge = bridge,
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller.syncAutoCapitalization(autoCapEnabled = true)
 
@@ -534,7 +542,8 @@ class KetomKeyboardControllerTest {
             bridge = bridge,
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller.syncAutoCapitalization(autoCapEnabled = false)
 
@@ -563,7 +572,8 @@ class KetomKeyboardControllerTest {
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
-            predictionEngine = PredictionEngine(dict, Dispatchers.Unconfined)
+            predictionEngine = PredictionEngine(dict, Dispatchers.Unconfined),
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller.syncAutoCapitalization(autoCapEnabled = false)
 
@@ -597,7 +607,8 @@ class KetomKeyboardControllerTest {
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
-            initialUndoEnabled = true
+            initialUndoEnabled = true,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         // Delete two chars while enabled -> recorded on undo stack
@@ -647,7 +658,8 @@ class KetomKeyboardControllerTest {
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
             predictionEngine = predEngine,
-            glideTypingEngine = glideEngine
+            glideTypingEngine = glideEngine,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller.syncAutoCapitalization(autoCapEnabled = false)
 
@@ -740,7 +752,8 @@ class KetomKeyboardControllerTest {
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
             clockMillis = { fakeNow },
-            clipChipTtlMs = 5L * 60_000L
+            clipChipTtlMs = 5L * 60_000L,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         val clipUrl = com.example.data.local.ClipboardEntity(
@@ -803,7 +816,8 @@ class KetomKeyboardControllerTest {
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
             clockMillis = { fakeNow },
-            clipChipTtlMs = 5L * 60_000L
+            clipChipTtlMs = 5L * 60_000L,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         val unpinnedClip = com.example.data.local.ClipboardEntity(
@@ -898,7 +912,8 @@ class KetomKeyboardControllerTest {
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
-            predictionEngine = engine
+            predictionEngine = engine,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         workController.syncAutoCapitalization(autoCapEnabled = false)
         "contra".forEach { ch -> workController.onKeyTap(ch.toString(), autoCapEnabled = false) }
@@ -911,7 +926,8 @@ class KetomKeyboardControllerTest {
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
-            predictionEngine = engine
+            predictionEngine = engine,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         logicController.syncAutoCapitalization(autoCapEnabled = false)
         "contra".forEach { ch -> logicController.onKeyTap(ch.toString(), autoCapEnabled = false) }
@@ -924,7 +940,8 @@ class KetomKeyboardControllerTest {
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
-            predictionEngine = engine
+            predictionEngine = engine,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         designController.syncAutoCapitalization(autoCapEnabled = false)
         "contra".forEach { ch -> designController.onKeyTap(ch.toString(), autoCapEnabled = false) }
@@ -952,7 +969,8 @@ class KetomKeyboardControllerTest {
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
-            predictionEngine = engine
+            predictionEngine = engine,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller.syncAutoCapitalization(autoCapEnabled = false)
         "ket".forEach { ch -> controller.onKeyTap(ch.toString(), autoCapEnabled = false, isIncognito = false) }
@@ -965,7 +983,8 @@ class KetomKeyboardControllerTest {
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
-            predictionEngine = engine
+            predictionEngine = engine,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller2.syncAutoCapitalization(autoCapEnabled = false)
         "ket".forEach { ch -> controller2.onKeyTap(ch.toString(), autoCapEnabled = false, isIncognito = false) }
@@ -988,7 +1007,8 @@ class KetomKeyboardControllerTest {
             bridge = bridge,
             scope = scope,
             initialPhoneHeightScale = 0.50f,
-            initialTabletHeightScale = 1.80f
+            initialTabletHeightScale = 1.80f,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         // Initial values are clamped to [0.85f, 1.35f]
@@ -1093,7 +1113,8 @@ class KetomKeyboardControllerTest {
             bridge = bridge,
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller.syncAutoCapitalization(autoCapEnabled = false)
 
@@ -1131,7 +1152,8 @@ class KetomKeyboardControllerTest {
             bridge = bridge,
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller.syncAutoCapitalization(autoCapEnabled = false)
 
@@ -1166,7 +1188,8 @@ class KetomKeyboardControllerTest {
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
             initialUndoEnabled = true,
-            clockMillis = { nowMs }
+            clockMillis = { nowMs },
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
         controller.syncAutoCapitalization(autoCapEnabled = false)
 
@@ -1204,7 +1227,8 @@ class KetomKeyboardControllerTest {
             bridge = bridge,
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         val custom = KeyboardThemeConfig(
@@ -1241,7 +1265,8 @@ class KetomKeyboardControllerTest {
             bridge = bridge,
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         // Default is enabled
@@ -1280,7 +1305,8 @@ class KetomKeyboardControllerTest {
             computeDispatcher = Dispatchers.Unconfined,
             ioDispatcher = Dispatchers.Unconfined,
             glideTypingEngine = engine,
-            clockMillis = { fakeNow }
+            clockMillis = { fakeNow },
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         val keyMap = hashMapOf(
@@ -1343,7 +1369,8 @@ class KetomKeyboardControllerTest {
             bridge = spyBridge,
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         controller.onSpacebarDragStart()
@@ -1381,7 +1408,8 @@ class KetomKeyboardControllerTest {
             bridge = spyBridge,
             scope = scope,
             computeDispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcherOverride = Dispatchers.Unconfined
         )
 
         // Single ASCII '!' delete skips selection check IPC when controller knows no selection is active
@@ -1536,5 +1564,38 @@ class KetomKeyboardControllerTest {
         )
         val reconstructedTotal = keyH * 4f + 6f + 46f + 12f + 42f + 24f + 28f + 4f
         assertEquals(targetHeightDp, reconstructedTotal, 0.01f)
+    }
+
+    @Test
+    fun phase1ThreadContract_updatesCurrentWordPrefixAndInvalidatesOnImeFinish() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val bridge = SandboxEditorBridge("")
+        val dict = UserDictionary(ioDispatcher = Dispatchers.Unconfined, seedBaseline = false)
+        val engine = PredictionEngine(dictionary = dict, computeDispatcher = Dispatchers.Unconfined)
+        val controller = KetomKeyboardController(
+            bridge = bridge,
+            scope = scope,
+            computeDispatcher = Dispatchers.Unconfined,
+            ioDispatcher = Dispatchers.Unconfined,
+            predictionEngine = engine,
+            mainDispatcherOverride = Dispatchers.Unconfined
+        )
+
+        controller.loadAdaptiveStoresAsync(autoCapEnabled = false)
+        controller.onImeShown(autoCapEnabled = false)
+        "ket".forEach { ch -> controller.onKeyTap(ch.toString(), autoCapEnabled = false) }
+        assertEquals("Ket", controller.state.value.currentWordPrefix)
+
+        controller.onSpacebarTapCommit(autoCapEnabled = false)
+        assertEquals("", controller.state.value.currentWordPrefix)
+
+        "ket".forEach { ch -> controller.onKeyTap(ch.toString(), autoCapEnabled = false) }
+        assertEquals("ket", controller.state.value.currentWordPrefix)
+
+        controller.onImeFinished(isIncognito = false)
+        controller.onImeShown(autoCapEnabled = false)
+        assertEquals("ket", controller.state.value.currentWordPrefix)
+
+        scope.cancel()
     }
 }

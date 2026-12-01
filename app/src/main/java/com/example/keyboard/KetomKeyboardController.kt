@@ -18,6 +18,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.BreakIterator
 import kotlin.math.roundToLong
 
@@ -87,6 +89,13 @@ data class HapticConfig(
  * emoji mode switching + recent tracking, accelerated backspace, undo, spacebar cursor drag,
  * auto-capitalization, customizable haptic intensity, and background off-main-thread
  * snippet/clipboard indexing.
+ *
+ * Phase 1 threading model:
+ * - Main ([mainDispatcher]): all bridge/InputConnection calls, [updateUiState] calls,
+ *   [refreshPredictionsAsync], glide candidate commits, undo pushes, and cache installs.
+ * - [computeDispatcher]: single conflated prediction worker, word recording/removal,
+ *   glide ranking, and clip-chip/snippet preparation.
+ * - [ioDispatcher]: adaptive store loading and asynchronous cache warming.
  */
 @Stable
 class KetomKeyboardController(
@@ -110,8 +119,18 @@ class KetomKeyboardController(
     initialThemeConfig: KeyboardThemeConfig = KeyboardThemeConfig(),
     initialKeyTouchAnimationsEnabled: Boolean = true,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
-    private val clipChipTtlMs: Long = DEFAULT_CLIP_CHIP_TTL_MS
+    private val clipChipTtlMs: Long = DEFAULT_CLIP_CHIP_TTL_MS,
+    /**
+     * Optional override for the dispatcher used to hop results back to the Main thread.
+     * null (default) -> Dispatchers.Main.immediate, resolved lazily so JVM unit tests that never
+     * hop do not need a Main dispatcher installed.
+     */
+    private val mainDispatcherOverride: CoroutineDispatcher? = null
 ) {
+    private val mainDispatcher: CoroutineDispatcher by lazy {
+        mainDispatcherOverride ?: Dispatchers.Main.immediate
+    }
+
     private val _state = MutableStateFlow(KeyboardUiState(undoEnabled = initialUndoEnabled))
     val state: StateFlow<KeyboardUiState> = _state.asStateFlow()
 
@@ -208,6 +227,11 @@ class KetomKeyboardController(
     @Volatile
     private var isBackspaceHoldActive = false
 
+    /**
+     * Single-writer contract: call from the Main thread only. It fans the new state out to the
+     * focused slice flows; calling it concurrently from several threads can let a stale snapshot
+     * overwrite a newer slice value.
+     */
     private inline fun updateUiState(crossinline transform: (KeyboardUiState) -> KeyboardUiState) {
         val updated = _state.updateAndGet { transform(it) }
         if (_layerFlow.value != updated.layer) _layerFlow.value = updated.layer
@@ -283,7 +307,17 @@ class KetomKeyboardController(
     private val clipDismissLock = Any()
     private val dismissedClipRecords = LinkedHashMap<String, DismissedClipRecord>(32)
     private var latestSourceClips: List<ClipboardEntity> = emptyList()
-    private var predictionJob: Job? = null
+
+    // Conflated prediction pipeline: newest request wins; ONE worker on computeDispatcher.
+    private class PredictionRequest(
+        val tail: String,
+        val shift: ShiftMode,
+        val autoCap: Boolean
+    )
+
+    private val predictionRequests = Channel<PredictionRequest>(Channel.CONFLATED)
+    private var predictionWorker: Job? = null
+
     private var glideScoringJob: Job? = null
     private var glideCommitJob: Job? = null
     private var cacheWarmJob: Job? = null
@@ -300,9 +334,13 @@ class KetomKeyboardController(
     private var pendingGlideGeometry: GlideKeyboardGeometry? = null
     private var pendingGlideSnapshot: List<GlidePoint>? = null
     private var glideDirty: Boolean = false
+    @Volatile
     private var lastGlideDispatchMs: Long = Long.MIN_VALUE / 4
 
-    // Prediction deduplication state
+    // Haptic throttle for backspace repeat (Main thread only)
+    private var lastHapticMs: Long = 0L
+
+    // Prediction deduplication state (MAIN thread only; see refreshPredictionsAsync)
     private var lastPredictionTail: String? = null
     private var lastPredictionShift: ShiftMode? = null
     private var lastPredictionAutoCap: Boolean = true
@@ -331,15 +369,17 @@ class KetomKeyboardController(
 
     /**
      * Loads persisted learned words and recent emojis on [ioDispatcher] without
-     * stalling the Main Thread, then refreshes initial word predictions.
+     * stalling the Main Thread, then hops to Main to refresh initial word predictions.
      */
     fun loadAdaptiveStoresAsync(autoCapEnabled: Boolean = true) {
         adaptiveLoadJob?.cancel()
         adaptiveLoadJob = scope.launch(ioDispatcher) {
             predictionEngine.loadDictionary()
             recentEmojiStore.loadFromPersistence()
-            predictionsInvalidated = true
-            refreshPredictionsAsync(autoCapEnabled)
+            withContext(mainDispatcher) {
+                predictionsInvalidated = true
+                refreshPredictionsAsync(autoCapEnabled)
+            }
         }
     }
 
@@ -586,8 +626,10 @@ class KetomKeyboardController(
     fun onImeFinished(isIncognito: Boolean = isIncognitoActive) {
         backspaceHoldJob?.cancel()
         backspaceHoldJob = null
-        predictionJob?.cancel()
-        predictionJob = null
+        predictionWorker?.cancel()
+        predictionWorker = null
+        predictionRequests.tryReceive() // drop any queued request
+        predictionsInvalidated = true   // force a fresh prediction pass on next show
         glideScoringJob?.cancel()
         glideScoringJob = null
         glideCommitJob?.cancel()
@@ -673,6 +715,7 @@ class KetomKeyboardController(
      */
     fun destroy() {
         onImeFinished(isIncognito = isIncognitoActive)
+        predictionRequests.close()
         undoAutoClearJob?.cancel()
         undoAutoClearJob = null
         settingsBindJob?.cancel()
@@ -818,28 +861,31 @@ class KetomKeyboardController(
     }
 
     /**
-     * Warms the preceding text cache off the Main Thread (Dispatchers.IO) on focus changes,
-     * then updates auto-capitalization and word predictions without stalling UI layout/draw.
+     * Warms the preceding text cache: the Binder read happens on [ioDispatcher], then the result is
+     * installed and auto-capitalization / predictions are refreshed on Main so UI state keeps a
+     * single writer thread.
      */
     fun warmTextCacheAsync(autoCapEnabled: Boolean) {
         cacheWarmJob?.cancel()
         cacheWarmJob = scope.launch(ioDispatcher) {
             val snapshot = bridge.getTextBeforeCursor(MAX_TEXT_CACHE_CHARS)
-            synchronized(cacheLock) {
-                precedingTextCache.setLength(0)
-                precedingTextCache.append(snapshot)
-                isCacheValid = true
-                cacheMayBeTruncated = snapshot.length >= MAX_TEXT_CACHE_CHARS
-                possiblyHasSelection = true
-            }
-            predictionsInvalidated = true
-            if (autoCapEnabled && _state.value.shiftMode != ShiftMode.CAPS_LOCK) {
-                val shouldCap = shouldAutoCapitalize(snapshot)
-                updateUiState {
-                    it.copy(shiftMode = if (shouldCap) ShiftMode.SHIFT_ONCE else ShiftMode.LOWERCASE)
+            withContext(mainDispatcher) {
+                synchronized(cacheLock) {
+                    precedingTextCache.setLength(0)
+                    precedingTextCache.append(snapshot)
+                    isCacheValid = true
+                    cacheMayBeTruncated = snapshot.length >= MAX_TEXT_CACHE_CHARS
+                    possiblyHasSelection = true
                 }
+                predictionsInvalidated = true
+                if (autoCapEnabled && _state.value.shiftMode != ShiftMode.CAPS_LOCK) {
+                    val shouldCap = shouldAutoCapitalize(snapshot)
+                    updateUiState {
+                        it.copy(shiftMode = if (shouldCap) ShiftMode.SHIFT_ONCE else ShiftMode.LOWERCASE)
+                    }
+                }
+                refreshPredictionsAsync(autoCapEnabled)
             }
-            refreshPredictionsAsync(autoCapEnabled)
         }
     }
 
@@ -866,7 +912,6 @@ class KetomKeyboardController(
     ): String {
         finishPendingBackspaceRepeatSessionIfActive()
         lastGlideSwapLength = 0
-        emitHaptic(1.0f)
         val currentState = _state.value
         val charToInsert = if (currentState.layer == KeyboardLayer.ALPHA &&
             rawLabel.length == 1 &&
@@ -885,7 +930,9 @@ class KetomKeyboardController(
             learnCompletedWordFromCache(isIncognito)
         }
 
+        // Commit FIRST so the vibrator Binder call can never delay the character
         bridge.commitText(charToInsert)
+        emitHaptic(1.0f)
         appendToPrecedingCache(charToInsert)
 
         if (currentState.layer == KeyboardLayer.ALPHA) {
@@ -947,8 +994,8 @@ class KetomKeyboardController(
         isIncognito: Boolean
     ) {
         lastGlideSwapLength = 0
-        emitHaptic(hapticMultiplier)
         bridge.replaceTextBeforeCursor(replacedText.length, alternateText)
+        emitHaptic(hapticMultiplier)
         removeFromPrecedingCacheTail(replacedText.length)
         appendToPrecedingCache(alternateText)
 
@@ -970,7 +1017,6 @@ class KetomKeyboardController(
         isIncognito: Boolean = isIncognitoActive
     ) {
         lastGlideSwapLength = 0
-        emitHaptic(0.35f)
         val currentState = _state.value
         val charToInsert = if (currentState.layer == KeyboardLayer.ALPHA &&
             rawLabel.length == 1 &&
@@ -988,6 +1034,7 @@ class KetomKeyboardController(
             learnCompletedWordFromCache(isIncognito)
         }
         bridge.commitText(charToInsert)
+        emitHaptic(0.35f)
         appendToPrecedingCache(charToInsert)
 
         if (currentState.layer == KeyboardLayer.ALPHA && currentState.shiftMode == ShiftMode.SHIFT_ONCE) {
@@ -1002,9 +1049,9 @@ class KetomKeyboardController(
     ) {
         finishPendingBackspaceRepeatSessionIfActive()
         lastGlideSwapLength = 0
-        emitHaptic(1.1f)
         learnCompletedWordFromCache(isIncognito)
         bridge.performEnterAction()
+        emitHaptic(1.1f)
         appendToPrecedingCache("\n")
         if (autoCapEnabled && _state.value.shiftMode != ShiftMode.CAPS_LOCK) {
             syncAutoCapitalizationFromCache(autoCapEnabled)
@@ -1013,7 +1060,6 @@ class KetomKeyboardController(
     }
 
     fun onShiftTap(lastTapMillis: Long, nowMillis: Long): Long {
-        emitHaptic(1.0f)
         val isDoubleTap = (nowMillis - lastTapMillis) < 320L
         updateUiState { current ->
             val next = when {
@@ -1023,30 +1069,30 @@ class KetomKeyboardController(
             }
             current.copy(shiftMode = next)
         }
+        emitHaptic(1.0f)
         refreshPredictionsAsync(autoCapEnabled = true)
         return nowMillis
     }
 
     fun toggleSymbolsLayer() {
-        emitHaptic(1.0f)
         updateUiState {
             val next = if (it.layer == KeyboardLayer.ALPHA) KeyboardLayer.SYMBOLS_1 else KeyboardLayer.ALPHA
             previousTypingLayer = next
             it.copy(layer = next)
         }
+        emitHaptic(1.0f)
     }
 
     fun cycleSymbolSubLayer() {
-        emitHaptic(1.0f)
         updateUiState {
             val next = if (it.layer == KeyboardLayer.SYMBOLS_1) KeyboardLayer.SYMBOLS_2 else KeyboardLayer.SYMBOLS_1
             previousTypingLayer = next
             it.copy(layer = next)
         }
+        emitHaptic(1.0f)
     }
 
     fun toggleEmojiLayer() {
-        emitHaptic(1.0f)
         updateUiState { current ->
             if (current.layer == KeyboardLayer.EMOJI) {
                 val restore = if (previousTypingLayer == KeyboardLayer.EMOJI) KeyboardLayer.ALPHA else previousTypingLayer
@@ -1056,14 +1102,15 @@ class KetomKeyboardController(
                 current.copy(layer = KeyboardLayer.EMOJI)
             }
         }
+        emitHaptic(1.0f)
     }
 
     fun openTypingLayerFromEmoji() {
-        emitHaptic(1.0f)
         updateUiState { current ->
             val restore = if (previousTypingLayer == KeyboardLayer.EMOJI) KeyboardLayer.ALPHA else previousTypingLayer
             current.copy(layer = restore)
         }
+        emitHaptic(1.0f)
     }
 
     fun onEmojiTap(
@@ -1073,8 +1120,8 @@ class KetomKeyboardController(
     ) {
         finishPendingBackspaceRepeatSessionIfActive()
         lastGlideSwapLength = 0
-        emitHaptic(0.95f)
         bridge.commitText(emoji)
+        emitHaptic(0.95f)
         appendToPrecedingCache(emoji)
         recentEmojiStore.recordEmoji(emoji, isIncognito = isIncognito, scope = scope)
         syncAutoCapitalizationFromCache(autoCapEnabled)
@@ -1102,8 +1149,8 @@ class KetomKeyboardController(
         val otp = detectedOtp.value ?: return
         finishPendingBackspaceRepeatSessionIfActive()
         lastGlideSwapLength = 0
-        emitHaptic(1.0f)
         bridge.commitText(otp.code)
+        emitHaptic(1.0f)
         if (!isIncognito) {
             appendToPrecedingCache(otp.code)
         } else {
@@ -1125,20 +1172,19 @@ class KetomKeyboardController(
         isIncognito: Boolean = isIncognitoActive
     ) {
         finishPendingBackspaceRepeatSessionIfActive()
-        emitHaptic(0.95f)
         if (lastGlideSwapLength > 0) {
             val prefixSpace = if (lastGlideSwapPrefixSpace) " " else ""
             val replacement = "$prefixSpace${prediction.displayWord} "
             bridge.replaceTextBeforeCursor(lastGlideSwapLength, replacement)
+            emitHaptic(0.95f)
             removeFromPrecedingCacheTail(lastGlideSwapLength)
             appendToPrecedingCache(replacement)
             lastGlideSwapLength = replacement.length
 
-            predictionEngine.recordCommittedWord(
+            recordCommittedWordAsync(
                 word = prediction.word,
                 previousWord = lastGlideSwapPrevWord,
                 isIncognito = isIncognito,
-                scope = scope,
                 contextWords = lastGlideSwapContextWords
             )
 
@@ -1159,13 +1205,13 @@ class KetomKeyboardController(
 
         val textToCommit = "${prediction.displayWord} "
         bridge.commitText(textToCommit)
+        emitHaptic(0.95f)
         appendToPrecedingCache(textToCommit)
 
-        predictionEngine.recordCommittedWord(
+        recordCommittedWordAsync(
             word = prediction.word,
             previousWord = ctx.previousWord,
             isIncognito = isIncognito,
-            scope = scope,
             contextWords = ctx.contextWords
         )
 
@@ -1301,8 +1347,9 @@ class KetomKeyboardController(
     /**
      * Finalizes the glide gesture on finger release: evaluates the complete trajectory off the
      * Main Thread (reusing pre-scored results when current), commits the top candidate cleanly
-     * into [InputConnection], records adaptive frequency/bigrams (unless [isIncognito]), and keeps
-     * alternate candidates available for instant 1-tap swap in the suggestion strip.
+     * into [InputConnection] ON THE MAIN THREAD, records adaptive frequency/bigrams off-main
+     * (unless [isIncognito]), and keeps alternate candidates available for instant 1-tap swap
+     * in the suggestion strip.
      */
     fun onGlideComplete(
         geometry: GlideKeyboardGeometry,
@@ -1342,12 +1389,17 @@ class KetomKeyboardController(
                 allCaps = allCaps,
                 limit = MAX_PREDICTIONS
             )
-            commitGlideCandidates(
-                ranked = ranked,
-                previousWord = prevWord,
-                autoCapEnabled = autoCapEnabled,
-                isIncognito = isIncognito
-            )
+            // Ranking is off-main; the InputConnection commit + UI state must run on Main.
+            // If this job is cancelled while ranking, withContext throws CancellationException
+            // and no stray commit happens.
+            withContext(mainDispatcher) {
+                commitGlideCandidates(
+                    ranked = ranked,
+                    previousWord = prevWord,
+                    autoCapEnabled = autoCapEnabled,
+                    isIncognito = isIncognito
+                )
+            }
         }
     }
 
@@ -1366,6 +1418,9 @@ class KetomKeyboardController(
         refreshPredictionsAsync(autoCapEnabled)
     }
 
+    /**
+     * MAIN THREAD ONLY. Commits the top glide candidate, then records the word off-main.
+     */
     private fun commitGlideCandidates(
         ranked: List<WordPrediction>,
         previousWord: String?,
@@ -1387,17 +1442,16 @@ class KetomKeyboardController(
             "${top.displayWord} "
         }
 
-        emitHaptic(0.95f)
         bridge.commitText(committedText)
+        emitHaptic(0.95f)
         appendToPrecedingCache(committedText)
-        pushToUndo(committedText)
+        pushToUndo(committedText) // still gated by undoEnabled inside pushToUndo
 
         val contextWords = glideContextWords
-        predictionEngine.recordCommittedWord(
+        recordCommittedWordAsync(
             word = top.word,
             previousWord = previousWord,
             isIncognito = isIncognito,
-            scope = scope,
             contextWords = contextWords
         )
 
@@ -1416,29 +1470,41 @@ class KetomKeyboardController(
         _predictions.value = ranked
     }
 
+    /**
+     * Removes a learned word on [computeDispatcher] (it takes the dictionary lock), then hops
+     * back to Main for the notice + prediction refresh.
+     */
     fun onPredictionLongPressRemove(
         word: String,
         autoCapEnabled: Boolean = true,
         isIncognito: Boolean = isIncognitoActive
     ) {
         emitHaptic(0.75f)
-        val removed = predictionEngine.removeLearnedWord(
-            word = word,
-            isIncognito = isIncognito,
-            scope = scope
-        )
-        if (removed) {
-            predictionsInvalidated = true
-            removedNoticeJob?.cancel()
-            updateUiState { it.copy(removedPredictionNotice = word) }
-            removedNoticeJob = scope.launch {
-                delay(1600L)
-                updateUiState { it.copy(removedPredictionNotice = null) }
+        scope.launch(computeDispatcher) {
+            val removed = predictionEngine.removeLearnedWord(
+                word = word,
+                isIncognito = isIncognito,
+                scope = scope
+            )
+            withContext(mainDispatcher) {
+                if (removed) {
+                    predictionsInvalidated = true
+                    removedNoticeJob?.cancel()
+                    updateUiState { it.copy(removedPredictionNotice = word) }
+                    removedNoticeJob = scope.launch {
+                        delay(1600L)
+                        updateUiState { it.copy(removedPredictionNotice = null) }
+                    }
+                }
+                refreshPredictionsAsync(autoCapEnabled)
             }
         }
-        refreshPredictionsAsync(autoCapEnabled)
     }
 
+    /**
+     * MAIN THREAD ONLY. Cheap dedupe + enqueue; the actual ranking runs on the single
+     * conflated prediction worker on [computeDispatcher].
+     */
     fun refreshPredictionsAsync(autoCapEnabled: Boolean = true) {
         // Defer prediction recomputation during continuous Backspace repeat to avoid strip jitter
         if (_isBackspaceRepeatingFlow.value) return
@@ -1447,8 +1513,7 @@ class KetomKeyboardController(
         if (!predictionsInvalidated &&
             tail == lastPredictionTail &&
             shiftSnapshot == lastPredictionShift &&
-            autoCapEnabled == lastPredictionAutoCap &&
-            predictionJob?.isActive != true
+            autoCapEnabled == lastPredictionAutoCap
         ) {
             return
         }
@@ -1457,27 +1522,43 @@ class KetomKeyboardController(
         lastPredictionAutoCap = autoCapEnabled
         predictionsInvalidated = false
 
-        predictionJob?.cancel()
-        predictionJob = scope.launch(computeDispatcher) {
-            val ctx = PredictionEngine.extractContext(tail)
-            val capitalizeFirst = autoCapEnabled && (ctx.isSentenceStart || shiftSnapshot != ShiftMode.LOWERCASE)
-            val ranked = predictionEngine.predict(
-                prefix = ctx.currentPrefix,
-                previousWord = ctx.previousWord,
-                capitalizeFirst = capitalizeFirst,
-                limit = MAX_PREDICTIONS,
-                contextWords = ctx.contextWords,
-                paragraphContextWords = ctx.paragraphContextWords
-            )
-            updateUiState { current ->
-                if (current.currentWordPrefix == ctx.currentPrefix) {
-                    current
-                } else {
-                    current.copy(currentWordPrefix = ctx.currentPrefix)
-                }
-            }
-            _predictions.value = ranked
+        // currentWordPrefix kept for API compatibility; computed on Main from the cached tail
+        // (same definition as PredictionEngine.extractContext(...).currentPrefix).
+        val prefixNow = trailingWordPrefix(tail)
+        if (_state.value.currentWordPrefix != prefixNow) {
+            updateUiState { it.copy(currentWordPrefix = prefixNow) }
         }
+
+        ensurePredictionWorker()
+        predictionRequests.trySend(PredictionRequest(tail, shiftSnapshot, autoCapEnabled))
+    }
+
+    private fun ensurePredictionWorker() {
+        if (predictionWorker?.isActive == true) return
+        predictionWorker = scope.launch(computeDispatcher) {
+            for (req in predictionRequests) {
+                val ctx = PredictionEngine.extractContext(req.tail)
+                val capitalizeFirst = req.autoCap &&
+                    (ctx.isSentenceStart || req.shift != ShiftMode.LOWERCASE)
+                val ranked = predictionEngine.predict(
+                    prefix = ctx.currentPrefix,
+                    previousWord = ctx.previousWord,
+                    capitalizeFirst = capitalizeFirst,
+                    limit = MAX_PREDICTIONS,
+                    contextWords = ctx.contextWords,
+                    paragraphContextWords = ctx.paragraphContextWords
+                )
+                // Don't overwrite live glide candidates / 1-tap alternates
+                if (_isGlidingFlow.value) continue
+                _predictions.value = ranked
+            }
+        }
+    }
+
+    private fun trailingWordPrefix(tail: String): String {
+        var idx = tail.length
+        while (idx > 0 && PredictionEngine.isWordChar(tail[idx - 1])) idx--
+        return if (idx < tail.length) tail.substring(idx) else ""
     }
 
     fun onBackspacePressDown(autoCapEnabled: Boolean) {
@@ -1676,8 +1757,8 @@ class KetomKeyboardController(
             return
         }
         val chunk = poppedChunk ?: return
-        emitHaptic(1.0f)
         bridge.commitText(chunk)
+        emitHaptic(1.0f)
         appendToPrecedingCache(chunk)
         updateUiState {
             it.copy(
@@ -1774,8 +1855,8 @@ class KetomKeyboardController(
     fun pasteText(text: String, autoCapEnabled: Boolean) {
         finishPendingBackspaceRepeatSessionIfActive()
         lastGlideSwapLength = 0
-        emitHaptic(1.0f)
         bridge.commitText(text)
+        emitHaptic(1.0f)
         appendToPrecedingCache(text)
         syncAutoCapitalizationFromCache(autoCapEnabled)
         refreshPredictionsAsync(autoCapEnabled)
@@ -1797,6 +1878,29 @@ class KetomKeyboardController(
                 )
                 predictionsInvalidated = true
             }
+        }
+    }
+
+    /**
+     * Records a committed word on [computeDispatcher] so the dictionary lock is never taken on Main.
+     * No-op in incognito mode (matches UserDictionary.recordWord).
+     */
+    private fun recordCommittedWordAsync(
+        word: String,
+        previousWord: String?,
+        isIncognito: Boolean,
+        contextWords: List<String>
+    ) {
+        if (isIncognito) return
+        scope.launch(computeDispatcher) {
+            predictionEngine.recordCommittedWord(
+                word = word,
+                previousWord = previousWord,
+                isIncognito = false,
+                scope = scope,
+                contextWords = contextWords
+            )
+            predictionsInvalidated = true
         }
     }
 
@@ -1942,6 +2046,12 @@ class KetomKeyboardController(
     private fun emitHaptic(keyMultiplier: Float) {
         val cfg = _hapticConfig.value
         if (!cfg.enabled || cfg.intensity <= 0f || keyMultiplier <= 0f) return
+        // Throttle during backspace hold / turbo repeat so haptic Binder IPC can't dominate the loop
+        if (_isBackspaceRepeatingFlow.value) {
+            val now = clockMillis()
+            if (now - lastHapticMs < BACKSPACE_REPEAT_HAPTIC_MIN_GAP_MS) return
+            lastHapticMs = now
+        }
         val effectiveIntensity = (cfg.intensity * keyMultiplier).coerceIn(0.05f, 1.5f)
         hapticHelper?.pulse(
             enabled = true,
@@ -2258,6 +2368,7 @@ class KetomKeyboardController(
         private const val MAX_DISMISSED_CLIP_RECORDS = 64
         private const val DISMISSED_CLIP_MEMORY_MS = 24L * 60L * 60_000L
         private const val GLIDE_SCORING_INTERVAL_MS = 36L
+        private const val BACKSPACE_REPEAT_HAPTIC_MIN_GAP_MS = 45L
 
         private val breakIteratorThreadLocal = object : ThreadLocal<BreakIterator>() {
             override fun initialValue(): BreakIterator = BreakIterator.getCharacterInstance()

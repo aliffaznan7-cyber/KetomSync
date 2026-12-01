@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.captionBar
@@ -104,6 +105,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
@@ -1529,8 +1531,6 @@ private fun KeyboardPredictionStrip(
     val removedWordNotice by controller.removedPredictionNoticeFlow.collectAsStateWithLifecycle()
     val isBackspaceRepeating by controller.isBackspaceRepeatingFlow.collectAsStateWithLifecycle()
     val visiblePredictions = remember(predictions) { predictions.take(3) }
-    val currentOnTap by rememberUpdatedState(onPredictionTap)
-    val currentOnLongPress by rememberUpdatedState(onPredictionLongPress)
 
     val stripCornerDp = (tokens.keyCornerRadiusDp ?: 12f).coerceIn(4f, 14f).dp
     val chipCornerDp = (tokens.keyCornerRadiusDp ?: 9f).coerceIn(4f, 12f).dp
@@ -1602,92 +1602,112 @@ private fun KeyboardPredictionStrip(
                                     .fillMaxHeight()
                             )
                         } else {
-                            var isPressed by remember(index) { mutableStateOf(false) }
-                            val pressProgress = rememberKetomPressProgress(isPressed, tokens.keyTouchAnimationsEnabled)
-                            val latestPrediction by rememberUpdatedState(prediction)
-                            val isPrimary = index == 0
-                            val restBg = when {
-                                isPrimary && isGliding -> tokens.keycapAccent
-                                isPrimary -> tokens.keycapStandard
-                                else -> Color.Transparent
-                            }
-
-                            Surface(
-                                shape = RoundedCornerShape(chipCornerDp),
-                                color = lerp(restBg, tokens.keycapPressed, pressProgress.value),
-                                border = if (tokens.showKeyBorder && isPrimary) {
-                                    BorderStroke(1.dp, tokens.keycapBorder)
-                                } else null,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxSize()
-                                    .ketomPressGraphicsLayer(
-                                        pressProgress = pressProgress,
-                                        animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                                        pressedScale = 0.96f
-                                    )
-                                    .testTag("prediction_chip_$index")
-                                    .semantics {
-                                        contentDescription = "Suggested word ${prediction.displayWord}. Hold to remove."
-                                    }
-                                    .onInstantTapOrLongPress(
-                                        key = index,
-                                        touchSlopPx = touchSlopPx,
-                                        longPressTimeoutMs = longPressMs,
-                                        onPressedChange = { isPressed = it },
-                                        onTap = { currentOnTap(latestPrediction) },
-                                        onLongPress = { currentOnLongPress(latestPrediction) }
-                                    )
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(horizontal = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center
-                                ) {
-                                    if (isPrimary && isGliding) {
-                                        Box(
-                                            modifier = Modifier
-                                                .padding(end = 5.dp)
-                                                .size(if (metrics.isTablet) 7.dp else 6.dp)
-                                                .clip(CircleShape)
-                                                .background(tokens.onKeycapAccent)
-                                        )
-                                    } else if (prediction.isLearned && !isIncognito) {
-                                        Icon(
-                                            imageVector = Icons.Default.AutoAwesome,
-                                            contentDescription = null,
-                                            tint = if (isPrimary) {
-                                                tokens.syncAccent
-                                            } else {
-                                                tokens.onKeyboardDeckMuted
-                                            },
-                                            modifier = Modifier
-                                                .padding(end = 4.dp)
-                                                .size(if (metrics.isTablet) 13.dp else 11.dp)
-                                        )
-                                    }
-                                    Text(
-                                        text = prediction.displayWord,
-                                        fontSize = metrics.predictionFontSize,
-                                        fontWeight = if (isPrimary) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = when {
-                                            isPressed -> tokens.onKeycapPressed
-                                            isPrimary && isGliding -> tokens.onKeycapAccent
-                                            isPrimary -> tokens.onKeycapStandard
-                                            else -> tokens.onKeyboardDeckMuted
-                                        },
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
+                            PredictionChip(
+                                index = index,
+                                prediction = prediction,
+                                isGliding = isGliding,
+                                isIncognito = isIncognito,
+                                metrics = metrics,
+                                chipCornerDp = chipCornerDp,
+                                touchSlopPx = touchSlopPx,
+                                longPressMs = longPressMs,
+                                onTap = onPredictionTap,
+                                onLongPress = onPredictionLongPress
+                            )
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.PredictionChip(
+    index: Int,
+    prediction: WordPrediction,
+    isGliding: Boolean,
+    isIncognito: Boolean,
+    metrics: AdaptiveKeyboardMetrics,
+    chipCornerDp: Dp,
+    touchSlopPx: Float,
+    longPressMs: Long,
+    onTap: (WordPrediction) -> Unit,
+    onLongPress: (WordPrediction) -> Unit
+) {
+    val tokens = LocalKetomTokens.current
+    val anim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
+    val latestPrediction by rememberUpdatedState(prediction)
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val isPrimary = index == 0
+    val restBg = when {
+        isPrimary && isGliding -> tokens.keycapAccent
+        isPrimary -> tokens.keycapStandard
+        else -> Color.Transparent
+    }
+
+    KetomPressSurface(
+        anim = anim,
+        restColor = restBg,
+        pressedColor = tokens.keycapPressed,
+        shape = RoundedCornerShape(chipCornerDp),
+        pressedScale = 0.96f,
+        border = if (tokens.showKeyBorder && isPrimary) BorderStroke(1.dp, tokens.keycapBorder) else null,
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxSize()
+            .testTag("prediction_chip_$index")
+            .semantics {
+                contentDescription = "Suggested word ${prediction.displayWord}. Hold to remove."
+            }
+            .onInstantTapOrLongPress(
+                key = index,
+                touchSlopPx = touchSlopPx,
+                longPressTimeoutMs = longPressMs,
+                onPressedChange = anim::setPressed,
+                onTap = { currentOnTap(latestPrediction) },
+                onLongPress = { currentOnLongPress(latestPrediction) }
+            )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (isPrimary && isGliding) {
+                Box(
+                    modifier = Modifier
+                        .padding(end = 5.dp)
+                        .size(if (metrics.isTablet) 7.dp else 6.dp)
+                        .clip(CircleShape)
+                        .background(tokens.onKeycapAccent)
+                )
+            } else if (prediction.isLearned && !isIncognito) {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    tint = if (isPrimary) tokens.syncAccent else tokens.onKeyboardDeckMuted,
+                    modifier = Modifier
+                        .padding(end = 4.dp)
+                        .size(if (metrics.isTablet) 13.dp else 11.dp)
+                )
+            }
+            Text(
+                text = prediction.displayWord,
+                fontSize = metrics.predictionFontSize,
+                fontWeight = if (isPrimary) FontWeight.SemiBold else FontWeight.Medium,
+                color = when {
+                    isPrimary && isGliding -> tokens.onKeycapAccent
+                    isPrimary -> tokens.onKeycapStandard
+                    else -> tokens.onKeyboardDeckMuted
+                },
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -1706,8 +1726,8 @@ private fun KeyboardEmojiPickerPanel(
     val tokens = LocalKetomTokens.current
     val touchSlopPx = LocalViewConfiguration.current.touchSlop
     var selectedCategory by remember { mutableStateOf(EmojiCategory.SMILEYS) }
-    var backspacePressed by remember { mutableStateOf(false) }
-    var abcPressed by remember { mutableStateOf(false) }
+    val abcAnim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
+    val backspaceAnim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
 
     val currentOnEmojiTap by rememberUpdatedState(onEmojiTap)
     val currentOnBack by rememberUpdatedState(onBackToTyping)
@@ -1737,52 +1757,13 @@ private fun KeyboardEmojiPickerPanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             items(EmojiCategory.entries, key = { it.id }) { category ->
-                val isSelected = selectedCategory == category
-                var tabPressed by remember { mutableStateOf(false) }
-                val tabPressProgress = rememberKetomPressProgress(tabPressed, tokens.keyTouchAnimationsEnabled)
-                val tabRestColor = if (isSelected) tokens.keycapAccent else tokens.keycapModifier.copy(alpha = 0.65f)
-
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = lerp(tabRestColor, tokens.keycapPressed, tabPressProgress.value),
-                    modifier = Modifier
-                        .height(categoryBarHeight)
-                        .ketomPressGraphicsLayer(
-                            pressProgress = tabPressProgress,
-                            animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                            pressedScale = 0.94f
-                        )
-                        .testTag("emoji_tab_${category.id}")
-                        .onScrollSafeInstantTap(
-                            key = category.id,
-                            touchSlopPx = touchSlopPx,
-                            onPressedChange = { tabPressed = it },
-                            onTap = { selectedCategory = category }
-                        )
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = if (metrics.isTablet) 14.dp else 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Text(
-                            text = category.iconGlyph,
-                            fontSize = if (metrics.isTablet) 18.sp else 16.sp
-                        )
-                        if (metrics.isTablet || isSelected) {
-                            Text(
-                                text = category.label,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (isSelected) {
-                                    tokens.onKeycapAccent
-                                } else {
-                                    tokens.onKeyboardDeckMuted
-                                }
-                            )
-                        }
-                    }
-                }
+                EmojiCategoryTab(
+                    category = category,
+                    isSelected = selectedCategory == category,
+                    metrics = metrics,
+                    touchSlopPx = touchSlopPx,
+                    onSelect = { selectedCategory = category }
+                )
             }
         }
 
@@ -1801,43 +1782,19 @@ private fun KeyboardEmojiPickerPanel(
                 items = displayedItems,
                 key = { "${it.category.id}_${it.symbol}" }
             ) { item ->
-                var cellPressed by remember { mutableStateOf(false) }
-                val cellPressProgress = rememberKetomPressProgress(cellPressed, tokens.keyTouchAnimationsEnabled)
-
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = lerp(Color.Transparent, tokens.keycapPressed, cellPressProgress.value),
-                    modifier = Modifier
-                        .height(metrics.emojiCellSize)
-                        .ketomPressGraphicsLayer(
-                            pressProgress = cellPressProgress,
-                            animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                            pressedScale = 0.88f
-                        )
-                        .testTag("emoji_cell_${item.symbol}")
-                        .semantics { contentDescription = item.label }
-                        .onScrollSafeInstantTap(
-                            key = item.symbol,
-                            touchSlopPx = touchSlopPx,
-                            onPressedChange = { cellPressed = it },
-                            onTap = { currentOnEmojiTap(item.symbol) }
-                        )
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            text = item.symbol,
-                            fontSize = metrics.emojiFontSize
-                        )
-                    }
-                }
+                EmojiCell(
+                    symbol = item.symbol,
+                    label = item.label,
+                    metrics = metrics,
+                    touchSlopPx = touchSlopPx,
+                    onTap = { currentOnEmojiTap(it) }
+                )
             }
         }
 
         // Bottom Emoji Action Footer: [ABC] | status | [Backspace]
         val footerShape = RoundedCornerShape((tokens.keyCornerRadiusDp ?: 10f).coerceIn(4f, 14f).dp)
         val footerBorder = if (tokens.showKeyBorder) BorderStroke(1.dp, tokens.keycapBorder) else null
-        val abcPressProgress = rememberKetomPressProgress(abcPressed, tokens.keyTouchAnimationsEnabled)
-        val backspacePressProgress = rememberKetomPressProgress(backspacePressed, tokens.keyTouchAnimationsEnabled)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1845,20 +1802,17 @@ private fun KeyboardEmojiPickerPanel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Surface(
+            KetomPressSurface(
+                anim = abcAnim,
+                restColor = tokens.keycapModifier,
+                pressedColor = tokens.keycapPressed,
                 shape = footerShape,
-                color = lerp(tokens.keycapModifier, tokens.keycapPressed, abcPressProgress.value),
                 border = footerBorder,
                 modifier = Modifier
                     .height(footerHeight)
-                    .ketomPressGraphicsLayer(
-                        pressProgress = abcPressProgress,
-                        animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                        pressedScale = 0.94f
-                    )
                     .testTag("emoji_back_to_abc")
                     .onTouchDownAction(
-                        onPressedChange = { abcPressed = it },
+                        onPressedChange = abcAnim::setPressed,
                         onDown = { currentOnBack() }
                     )
             ) {
@@ -1870,7 +1824,7 @@ private fun KeyboardEmojiPickerPanel(
                         text = "ABC",
                         fontSize = metrics.modifierFontSize,
                         fontWeight = FontWeight.SemiBold,
-                        color = lerp(tokens.onKeycapModifier, tokens.onKeycapPressed, abcPressProgress.value)
+                        color = tokens.onKeycapModifier
                     )
                 }
             }
@@ -1890,24 +1844,21 @@ private fun KeyboardEmojiPickerPanel(
                 overflow = TextOverflow.Ellipsis
             )
 
-            Surface(
+            KetomPressSurface(
+                anim = backspaceAnim,
+                restColor = tokens.keycapModifier,
+                pressedColor = tokens.keycapPressed,
                 shape = footerShape,
-                color = lerp(tokens.keycapModifier, tokens.keycapPressed, backspacePressProgress.value),
                 border = footerBorder,
                 modifier = Modifier
                     .height(footerHeight)
                     .width(if (metrics.isTablet) 72.dp else 56.dp)
-                    .ketomPressGraphicsLayer(
-                        pressProgress = backspacePressProgress,
-                        animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                        pressedScale = 0.94f
-                    )
                     .testTag("emoji_backspace_button")
                     .pointerInput(Unit) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             down.consume()
-                            backspacePressed = true
+                            backspaceAnim.setPressed(true)
                             currentOnBackspaceDown()
                             try {
                                 while (true) {
@@ -1918,7 +1869,7 @@ private fun KeyboardEmojiPickerPanel(
                                     }
                                 }
                             } finally {
-                                backspacePressed = false
+                                backspaceAnim.setPressed(false)
                                 currentOnBackspaceUp()
                             }
                         }
@@ -1928,11 +1879,99 @@ private fun KeyboardEmojiPickerPanel(
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Backspace,
                         contentDescription = "Delete character or emoji",
-                        tint = lerp(tokens.onKeycapModifier, tokens.onKeycapPressed, backspacePressProgress.value),
+                        tint = tokens.onKeycapModifier,
                         modifier = Modifier.size(if (metrics.isTablet) 22.dp else 19.dp)
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun EmojiCategoryTab(
+    category: EmojiCategory,
+    isSelected: Boolean,
+    metrics: AdaptiveKeyboardMetrics,
+    touchSlopPx: Float,
+    onSelect: () -> Unit
+) {
+    val tokens = LocalKetomTokens.current
+    val anim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
+    val currentOnSelect by rememberUpdatedState(onSelect)
+    val categoryBarHeight = if (metrics.isTablet) 42.dp else 36.dp
+    val restColor = if (isSelected) tokens.keycapAccent else tokens.keycapModifier.copy(alpha = 0.65f)
+
+    KetomPressSurface(
+        anim = anim,
+        restColor = restColor,
+        pressedColor = tokens.keycapPressed,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .height(categoryBarHeight)
+            .testTag("emoji_tab_${category.id}")
+            .onScrollSafeInstantTap(
+                key = category.id,
+                touchSlopPx = touchSlopPx,
+                onPressedChange = anim::setPressed,
+                onTap = { currentOnSelect() }
+            )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = if (metrics.isTablet) 14.dp else 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = category.iconGlyph,
+                fontSize = if (metrics.isTablet) 18.sp else 16.sp
+            )
+            if (metrics.isTablet || isSelected) {
+                Text(
+                    text = category.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (isSelected) tokens.onKeycapAccent else tokens.onKeyboardDeckMuted
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmojiCell(
+    symbol: String,
+    label: String,
+    metrics: AdaptiveKeyboardMetrics,
+    touchSlopPx: Float,
+    onTap: (String) -> Unit
+) {
+    val tokens = LocalKetomTokens.current
+    val anim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
+    val currentOnTap by rememberUpdatedState(onTap)
+
+    KetomPressSurface(
+        anim = anim,
+        restColor = Color.Transparent,
+        pressedColor = tokens.keycapPressed,
+        shape = RoundedCornerShape(10.dp),
+        pressedScale = 0.88f,
+        modifier = Modifier
+            .height(metrics.emojiCellSize)
+            .testTag("emoji_cell_$symbol")
+            .semantics { contentDescription = label }
+            .onScrollSafeInstantTap(
+                key = symbol,
+                touchSlopPx = touchSlopPx,
+                onPressedChange = anim::setPressed,
+                onTap = { currentOnTap(symbol) }
+            )
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = symbol,
+                fontSize = metrics.emojiFontSize
+            )
         }
     }
 }
@@ -2648,39 +2687,31 @@ private fun UndoFloorToggleChip(
     val tokens = LocalKetomTokens.current
     val selectedPolicy by controller.undoAutoClearPolicyFlow.collectAsStateWithLifecycle()
     val currentOnToggle by rememberUpdatedState(onTogglePicker)
-    var undoTimerPressed by remember { mutableStateOf(false) }
-    val pressProgress = rememberKetomPressProgress(undoTimerPressed, tokens.keyTouchAnimationsEnabled)
+    val anim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
 
     val chipHeight = metrics.utilityButtonSize
     // Fixed width prevents 2-char ("5m") vs 3-char ("10m", "15m", "Off") shifts in the strip
     val chipWidth = if (metrics.isTablet) 64.dp else 54.dp
 
-    val bgColor by animateColorAsState(
-        targetValue = when {
-            undoTimerPressed -> tokens.keycapPressed
-            showPicker -> tokens.keycapAccent
-            else -> tokens.keycapModifier
-        },
+    val restBg = animateColorAsState(
+        targetValue = if (showPicker) tokens.keycapAccent else tokens.keycapModifier,
         animationSpec = tween(durationMillis = 100),
         label = "undo_floor_toggle_bg"
     )
     val contentTint = if (showPicker) tokens.onKeycapAccent else tokens.onKeycapModifier
 
-    Surface(
+    KetomPressSurface(
+        anim = anim,
+        restColor = { restBg.value },
+        pressedColor = tokens.keycapPressed,
         shape = RoundedCornerShape(10.dp),
-        color = bgColor,
         border = if (tokens.showKeyBorder) BorderStroke(1.dp, tokens.keycapBorder) else null,
         modifier = Modifier
             .width(chipWidth)
             .height(chipHeight)
-            .ketomPressGraphicsLayer(
-                pressProgress = pressProgress,
-                animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                pressedScale = 0.94f
-            )
             .testTag("keyboard_undo_timer_toggle")
             .onTouchDownAction(
-                onPressedChange = { undoTimerPressed = it },
+                onPressedChange = anim::setPressed,
                 onDown = { currentOnToggle() }
             )
     ) {
@@ -2958,6 +2989,60 @@ private fun KeyboardHeightScaleBar(
 }
 
 @Composable
+private fun UtilityIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    iconSize: Dp,
+    buttonSize: Dp,
+    restColor: Color,
+    border: BorderStroke?,
+    testTag: String,
+    onDown: () -> Unit,
+    animateRest: Boolean = false
+) {
+    val tokens = LocalKetomTokens.current
+    val anim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
+    val currentOnDown by rememberUpdatedState(onDown)
+    // State (not delegate): read only in draw, so the 100 ms rest-color tween never recomposes the strip.
+    val animatedRest = animateColorAsState(
+        targetValue = restColor,
+        animationSpec = tween(durationMillis = 100),
+        label = "utility_button_rest"
+    )
+    val restProvider: () -> Color = if (animateRest) {
+        { animatedRest.value }
+    } else {
+        { restColor }
+    }
+
+    KetomPressSurface(
+        anim = anim,
+        restColor = restProvider,
+        pressedColor = tokens.keycapPressed,
+        shape = RoundedCornerShape(10.dp),
+        pressedScale = 0.92f,
+        border = border,
+        modifier = Modifier
+            .size(buttonSize)
+            .testTag(testTag)
+            .onTouchDownAction(
+                onPressedChange = anim::setPressed,
+                onDown = { currentOnDown() }
+            )
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(iconSize)
+            )
+        }
+    }
+}
+
+@Composable
 private fun KeyboardUtilityAndClipboardStrip(
     controller: KetomKeyboardController,
     undoEnabled: Boolean,
@@ -2981,6 +3066,8 @@ private fun KeyboardUtilityAndClipboardStrip(
     val buttonSize = metrics.utilityButtonSize
     val chipHeight = metrics.utilityButtonSize
     val stripGap = if (metrics.isTablet) 8.dp else 4.dp
+    val iconSizeDp = if (metrics.isTablet) 19.dp else 17.dp
+    val keyBorder = if (tokens.showKeyBorder) BorderStroke(1.dp, tokens.keycapBorder) else null
 
     val currentOnToggleSnippets by rememberUpdatedState(onToggleSnippets)
     val currentOnToggleIncognito by rememberUpdatedState(onToggleIncognito)
@@ -2990,12 +3077,6 @@ private fun KeyboardUtilityAndClipboardStrip(
 
     val showUndoTimerPicker = activeSubPanel == ActiveUtilitySubPanel.UNDO_FLOOR
     val showHeightPicker = activeSubPanel == ActiveUtilitySubPanel.HEIGHT_SCALE
-
-    var undoTogglePressed by remember { mutableStateOf(false) }
-    var snippetsPressed by remember { mutableStateOf(false) }
-    var incognitoPressed by remember { mutableStateOf(false) }
-    var heightTogglePressed by remember { mutableStateOf(false) }
-    var layoutCyclePressed by remember { mutableStateOf(false) }
 
     // Fixed-height Top Bar: in-place status overlays never shift vertical keyboard height
     Box(
@@ -3033,21 +3114,18 @@ private fun KeyboardUtilityAndClipboardStrip(
             }
 
             if (incognitoMode) {
-                val incognitoBadgePress = rememberKetomPressProgress(incognitoPressed, tokens.keyTouchAnimationsEnabled)
-                Surface(
+                val badgeAnim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
+                KetomPressSurface(
+                    anim = badgeAnim,
+                    restColor = tokens.incognitoAccent.copy(alpha = 0.2f),
+                    pressedColor = tokens.incognitoAccent.copy(alpha = 0.35f),
                     shape = RoundedCornerShape(12.dp),
-                    color = lerp(tokens.incognitoAccent.copy(alpha = 0.2f), tokens.incognitoAccent.copy(alpha = 0.35f), incognitoBadgePress.value),
                     border = BorderStroke(1.dp, tokens.incognitoAccent.copy(alpha = 0.6f)),
                     modifier = Modifier
                         .height(chipHeight)
-                        .ketomPressGraphicsLayer(
-                            pressProgress = incognitoBadgePress,
-                            animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                            pressedScale = 0.94f
-                        )
                         .testTag("keyboard_incognito_badge")
                         .onTouchDownAction(
-                            onPressedChange = { incognitoPressed = it },
+                            onPressedChange = badgeAnim::setPressed,
                             onDown = { currentOnToggleIncognito() }
                         )
                 ) {
@@ -3092,180 +3170,73 @@ private fun KeyboardUtilityAndClipboardStrip(
             )
 
             // Snippets & Macros button
-            val snippetsPress = rememberKetomPressProgress(snippetsPressed, tokens.keyTouchAnimationsEnabled)
-            val snippetsRestBg = if (showSnippetsDrawer) tokens.keycapAccent else tokens.keycapModifier
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = lerp(snippetsRestBg, tokens.keycapPressed, snippetsPress.value),
-                border = if (tokens.showKeyBorder) BorderStroke(1.dp, tokens.keycapBorder) else null,
-                modifier = Modifier
-                    .size(buttonSize)
-                    .ketomPressGraphicsLayer(
-                        pressProgress = snippetsPress,
-                        animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                        pressedScale = 0.92f
-                    )
-                    .testTag("keyboard_snippets_button")
-                    .onTouchDownAction(
-                        onPressedChange = { snippetsPressed = it },
-                        onDown = { currentOnToggleSnippets() }
-                    )
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Outlined.SnippetFolder,
-                        contentDescription = "Snippets and macros",
-                        tint = if (showSnippetsDrawer) tokens.onKeycapAccent else tokens.onKeycapModifier,
-                        modifier = Modifier.size(if (metrics.isTablet) 20.dp else 18.dp)
-                    )
-                }
-            }
+            UtilityIconButton(
+                icon = Icons.Outlined.SnippetFolder,
+                contentDescription = "Snippets and macros",
+                tint = if (showSnippetsDrawer) tokens.onKeycapAccent else tokens.onKeycapModifier,
+                iconSize = if (metrics.isTablet) 20.dp else 18.dp,
+                buttonSize = buttonSize,
+                restColor = if (showSnippetsDrawer) tokens.keycapAccent else tokens.keycapModifier,
+                border = keyBorder,
+                testTag = "keyboard_snippets_button",
+                onDown = { currentOnToggleSnippets() }
+            )
 
             // Incognito toggle icon
             if (!incognitoMode) {
-                val incogPress = rememberKetomPressProgress(incognitoPressed, tokens.keyTouchAnimationsEnabled)
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = lerp(tokens.keycapModifier, tokens.keycapPressed, incogPress.value),
-                    border = if (tokens.showKeyBorder) BorderStroke(1.dp, tokens.keycapBorder) else null,
-                    modifier = Modifier
-                        .size(buttonSize)
-                        .ketomPressGraphicsLayer(
-                            pressProgress = incogPress,
-                            animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                            pressedScale = 0.92f
-                        )
-                        .testTag("keyboard_incognito_toggle")
-                        .onTouchDownAction(
-                            onPressedChange = { incognitoPressed = it },
-                            onDown = { currentOnToggleIncognito() }
-                        )
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.VisibilityOff,
-                            contentDescription = "Enable incognito mode",
-                            tint = tokens.onKeycapModifier,
-                            modifier = Modifier.size(if (metrics.isTablet) 19.dp else 17.dp)
-                        )
-                    }
-                }
+                UtilityIconButton(
+                    icon = Icons.Default.VisibilityOff,
+                    contentDescription = "Enable incognito mode",
+                    tint = tokens.onKeycapModifier,
+                    iconSize = iconSizeDp,
+                    buttonSize = buttonSize,
+                    restColor = tokens.keycapModifier,
+                    border = keyBorder,
+                    testTag = "keyboard_incognito_toggle",
+                    onDown = { currentOnToggleIncognito() }
+                )
             }
 
             // Direct fixed-size Undo On/Off toggle button in the utility strip (zero layout jitter)
-            val undoTogglePress = rememberKetomPressProgress(undoTogglePressed, tokens.keyTouchAnimationsEnabled)
-            val undoToggleBg by animateColorAsState(
-                targetValue = when {
-                    undoTogglePressed -> tokens.keycapPressed
-                    undoEnabled -> tokens.keycapAccent
-                    else -> tokens.keycapModifier.copy(alpha = 0.6f)
-                },
-                animationSpec = tween(durationMillis = 100),
-                label = "utility_undo_toggle_bg"
+            UtilityIconButton(
+                icon = Icons.AutoMirrored.Filled.Undo,
+                contentDescription = if (undoEnabled) "Disable Undo feature" else "Enable Undo feature",
+                tint = if (undoEnabled) tokens.onKeycapAccent else tokens.onKeycapModifier.copy(alpha = 0.50f),
+                iconSize = iconSizeDp,
+                buttonSize = buttonSize,
+                restColor = if (undoEnabled) tokens.keycapAccent else tokens.keycapModifier.copy(alpha = 0.6f),
+                border = if (!undoEnabled || tokens.showKeyBorder) BorderStroke(1.dp, tokens.keycapBorder) else null,
+                testTag = "keyboard_undo_enabled_toggle",
+                onDown = { currentOnToggleUndoEnabled(!undoEnabled) },
+                animateRest = true
             )
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = undoToggleBg,
-                border = if (!undoEnabled || tokens.showKeyBorder) {
-                    BorderStroke(1.dp, tokens.keycapBorder)
-                } else null,
-                modifier = Modifier
-                    .size(buttonSize)
-                    .ketomPressGraphicsLayer(
-                        pressProgress = undoTogglePress,
-                        animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                        pressedScale = 0.92f
-                    )
-                    .testTag("keyboard_undo_enabled_toggle")
-                    .onTouchDownAction(
-                        onPressedChange = { undoTogglePressed = it },
-                        onDown = { currentOnToggleUndoEnabled(!undoEnabled) }
-                    )
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Undo,
-                        contentDescription = if (undoEnabled) "Disable Undo feature" else "Enable Undo feature",
-                        tint = if (undoEnabled) {
-                            tokens.onKeycapAccent
-                        } else {
-                            tokens.onKeycapModifier.copy(alpha = 0.50f)
-                        },
-                        modifier = Modifier.size(if (metrics.isTablet) 19.dp else 17.dp)
-                    )
-                }
-            }
 
             // Keyboard Height / Size Scale bar toggle button (fixed size = zero layout jitter)
-            val heightTogglePress = rememberKetomPressProgress(heightTogglePressed, tokens.keyTouchAnimationsEnabled)
-            val heightToggleBg by animateColorAsState(
-                targetValue = when {
-                    heightTogglePressed -> tokens.keycapPressed
-                    showHeightPicker -> tokens.keycapAccent
-                    else -> tokens.keycapModifier
-                },
-                animationSpec = tween(durationMillis = 100),
-                label = "utility_height_toggle_bg"
+            UtilityIconButton(
+                icon = Icons.Default.Height,
+                contentDescription = "Adjust keyboard height",
+                tint = if (showHeightPicker) tokens.onKeycapAccent else tokens.onKeycapModifier,
+                iconSize = iconSizeDp,
+                buttonSize = buttonSize,
+                restColor = if (showHeightPicker) tokens.keycapAccent else tokens.keycapModifier,
+                border = keyBorder,
+                testTag = "keyboard_height_toggle",
+                onDown = { currentOnToggleSubPanel(ActiveUtilitySubPanel.HEIGHT_SCALE) },
+                animateRest = true
             )
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = heightToggleBg,
-                border = if (tokens.showKeyBorder) BorderStroke(1.dp, tokens.keycapBorder) else null,
-                modifier = Modifier
-                    .size(buttonSize)
-                    .ketomPressGraphicsLayer(
-                        pressProgress = heightTogglePress,
-                        animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                        pressedScale = 0.92f
-                    )
-                    .testTag("keyboard_height_toggle")
-                    .onTouchDownAction(
-                        onPressedChange = { heightTogglePressed = it },
-                        onDown = { currentOnToggleSubPanel(ActiveUtilitySubPanel.HEIGHT_SCALE) }
-                    )
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Default.Height,
-                        contentDescription = "Adjust keyboard height",
-                        tint = if (showHeightPicker) {
-                            tokens.onKeycapAccent
-                        } else {
-                            tokens.onKeycapModifier
-                        },
-                        modifier = Modifier.size(if (metrics.isTablet) 19.dp else 17.dp)
-                    )
-                }
-            }
 
             // Layout mode cycle (Full / 1H Left / 1H Right / Floating)
-            val layoutCyclePress = rememberKetomPressProgress(layoutCyclePressed, tokens.keyTouchAnimationsEnabled)
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = lerp(tokens.keycapModifier, tokens.keycapPressed, layoutCyclePress.value),
-                border = if (tokens.showKeyBorder) BorderStroke(1.dp, tokens.keycapBorder) else null,
-                modifier = Modifier
-                    .size(buttonSize)
-                    .ketomPressGraphicsLayer(
-                        pressProgress = layoutCyclePress,
-                        animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                        pressedScale = 0.92f
-                    )
-                    .testTag("keyboard_layout_cycle_button")
-                    .onTouchDownAction(
-                        onPressedChange = { layoutCyclePressed = it },
-                        onDown = { currentOnCycleLayoutMode() }
-                    )
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Default.AspectRatio,
-                        contentDescription = "Switch keyboard layout mode",
-                        tint = tokens.onKeycapModifier,
-                        modifier = Modifier.size(if (metrics.isTablet) 19.dp else 17.dp)
-                    )
-                }
-            }
+            UtilityIconButton(
+                icon = Icons.Default.AspectRatio,
+                contentDescription = "Switch keyboard layout mode",
+                tint = tokens.onKeycapModifier,
+                iconSize = iconSizeDp,
+                buttonSize = buttonSize,
+                restColor = tokens.keycapModifier,
+                border = keyBorder,
+                testTag = "keyboard_layout_cycle_button",
+                onDown = { currentOnCycleLayoutMode() }
+            )
         }
 
         // In-place full-width overlay during active swipe-select or spacebar cursor drag (zero vertical height jump)
@@ -3288,21 +3259,18 @@ private fun OtpQuickChipSlot(
     val tokens = LocalKetomTokens.current
     val currentOnOtpTap by rememberUpdatedState(onOtpTap)
     val currentOnDismissOtp by rememberUpdatedState(onDismissOtp)
-    var otpPressed by remember { mutableStateOf(false) }
-    var otpDismissPressed by remember { mutableStateOf(false) }
-    val otpPressProgress = rememberKetomPressProgress(otpPressed, tokens.keyTouchAnimationsEnabled)
+    val otpAnim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
+    val dismissAnim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
 
-    Surface(
+    KetomPressSurface(
+        anim = otpAnim,
+        restColor = tokens.keycapAccent,
+        pressedColor = tokens.keycapPressed,
         shape = RoundedCornerShape(12.dp),
-        color = lerp(tokens.keycapAccent, tokens.keycapPressed, otpPressProgress.value),
+        pressedScale = 0.95f,
         border = BorderStroke(1.dp, tokens.syncAccent.copy(alpha = 0.65f)),
         modifier = Modifier
             .height(chipHeight)
-            .ketomPressGraphicsLayer(
-                pressProgress = otpPressProgress,
-                animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                pressedScale = 0.95f
-            )
             .testTag("keyboard_otp_chip")
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -3311,7 +3279,7 @@ private fun OtpQuickChipSlot(
                     .height(chipHeight)
                     .onTouchDownAction(
                         key = otp.code,
-                        onPressedChange = { otpPressed = it },
+                        onPressedChange = otpAnim::setPressed,
                         onDown = { currentOnOtpTap() }
                     )
                     .padding(
@@ -3335,22 +3303,19 @@ private fun OtpQuickChipSlot(
                     maxLines = 1
                 )
             }
-            val otpDismissProgress = rememberKetomPressProgress(otpDismissPressed, tokens.keyTouchAnimationsEnabled)
-            Surface(
+            KetomPressSurface(
+                anim = dismissAnim,
+                restColor = Color.Transparent,
+                pressedColor = tokens.onKeycapAccent.copy(alpha = 0.22f),
                 shape = CircleShape,
-                color = lerp(Color.Transparent, tokens.onKeycapAccent.copy(alpha = 0.22f), otpDismissProgress.value),
+                pressedScale = 0.90f,
                 modifier = Modifier
                     .padding(end = 4.dp)
                     .size(if (metrics.isTablet) 28.dp else 24.dp)
-                    .ketomPressGraphicsLayer(
-                        pressProgress = otpDismissProgress,
-                        animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                        pressedScale = 0.90f
-                    )
                     .testTag("keyboard_otp_dismiss")
                     .onTouchDownAction(
                         key = "dismiss_${otp.code}",
-                        onPressedChange = { otpDismissPressed = it },
+                        onPressedChange = dismissAnim::setPressed,
                         onDown = { currentOnDismissOtp() }
                     )
             ) {
@@ -3383,27 +3348,23 @@ private fun UndoControlsSlot(
 
     val tokens = LocalKetomTokens.current
     val currentOnUndo by rememberUpdatedState(onUndoTap)
-    var undoPressed by remember { mutableStateOf(false) }
+    val undoAnim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         if (showUndoAction) {
-            val undoPressProgress = rememberKetomPressProgress(undoPressed, tokens.keyTouchAnimationsEnabled)
-            Surface(
+            KetomPressSurface(
+                anim = undoAnim,
+                restColor = tokens.keycapAccent,
+                pressedColor = tokens.keycapPressed,
                 shape = RoundedCornerShape(12.dp),
-                color = lerp(tokens.keycapAccent, tokens.keycapPressed, undoPressProgress.value),
                 modifier = Modifier
                     .height(chipHeight)
-                    .ketomPressGraphicsLayer(
-                        pressProgress = undoPressProgress,
-                        animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                        pressedScale = 0.94f
-                    )
                     .testTag("keyboard_undo_button")
                     .onTouchDownAction(
-                        onPressedChange = { undoPressed = it },
+                        onPressedChange = undoAnim::setPressed,
                         onDown = { currentOnUndo() }
                     )
             ) {
@@ -3513,36 +3474,18 @@ private fun EmojiLayerToggleButton(
     val layer by controller.layerFlow.collectAsStateWithLifecycle()
     val isEmojiActive = layer == KeyboardLayer.EMOJI
     val currentOnToggleEmoji by rememberUpdatedState(onToggleEmoji)
-    var emojiPressed by remember { mutableStateOf(false) }
-    val emojiPressProgress = rememberKetomPressProgress(emojiPressed, tokens.keyTouchAnimationsEnabled)
-    val emojiRestBg = if (isEmojiActive) tokens.keycapAccent else tokens.keycapModifier
 
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = lerp(emojiRestBg, tokens.keycapPressed, emojiPressProgress.value),
+    UtilityIconButton(
+        icon = if (isEmojiActive) Icons.Filled.Keyboard else Icons.Outlined.EmojiEmotions,
+        contentDescription = if (isEmojiActive) "Back to keyboard" else "Open emoji picker",
+        tint = if (isEmojiActive) tokens.onKeycapAccent else tokens.onKeycapModifier,
+        iconSize = if (metrics.isTablet) 20.dp else 18.dp,
+        buttonSize = buttonSize,
+        restColor = if (isEmojiActive) tokens.keycapAccent else tokens.keycapModifier,
         border = if (tokens.showKeyBorder) BorderStroke(1.dp, tokens.keycapBorder) else null,
-        modifier = Modifier
-            .size(buttonSize)
-            .ketomPressGraphicsLayer(
-                pressProgress = emojiPressProgress,
-                animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                pressedScale = 0.92f
-            )
-            .testTag("keyboard_emoji_button")
-            .onTouchDownAction(
-                onPressedChange = { emojiPressed = it },
-                onDown = { currentOnToggleEmoji() }
-            )
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = if (isEmojiActive) Icons.Filled.Keyboard else Icons.Outlined.EmojiEmotions,
-                contentDescription = if (isEmojiActive) "Back to keyboard" else "Open emoji picker",
-                tint = if (isEmojiActive) tokens.onKeycapAccent else tokens.onKeycapModifier,
-                modifier = Modifier.size(if (metrics.isTablet) 20.dp else 18.dp)
-            )
-        }
-    }
+        testTag = "keyboard_emoji_button",
+        onDown = { currentOnToggleEmoji() }
+    )
 }
 
 @Composable
@@ -3649,66 +3592,86 @@ private fun ClipboardQuickChipsRow(
                 items = clipChips,
                 key = { "${it.entity.id}_${it.entity.updatedAtMillis}_${it.entity.content.hashCode()}" }
             ) { chip ->
-                var chipPressed by remember(chip.entity.id, chip.entity.updatedAtMillis) {
-                    mutableStateOf(false)
-                }
-                val chipPressProgress = rememberKetomPressProgress(chipPressed, tokens.keyTouchAnimationsEnabled)
-
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = lerp(tokens.keycapStandard, tokens.keycapPressed, chipPressProgress.value),
-                    border = BorderStroke(
-                        1.dp,
-                        if (chip.entity.isPinned) tokens.syncAccent.copy(alpha = 0.65f)
-                        else tokens.keycapBorder
-                    ),
-                    modifier = Modifier
-                        .height(chipHeight)
-                        .ketomPressGraphicsLayer(
-                            pressProgress = chipPressProgress,
-                            animationsEnabled = tokens.keyTouchAnimationsEnabled,
-                            pressedScale = 0.95f
-                        )
-                        .testTag("clipboard_chip_${chip.entity.id}")
-                        .onScrollSafeInstantTap(
-                            key = "${chip.entity.id}_${chip.entity.updatedAtMillis}",
-                            touchSlopPx = touchSlopPx,
-                            onPressedChange = { chipPressed = it },
-                            onTap = { currentClipTap(chip.entity) }
-                        )
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = if (metrics.isTablet) 14.dp else 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = when (chip.category) {
-                                ClipboardCategory.LINK -> Icons.Default.Link
-                                ClipboardCategory.CODE -> Icons.Default.Code
-                                ClipboardCategory.ADDRESS -> Icons.Default.LocationOn
-                                ClipboardCategory.TEXT ->
-                                    if (chip.isTabletSource) Icons.Default.TabletAndroid else Icons.Default.PhoneAndroid
-                            },
-                            contentDescription = chip.category.label,
-                            tint = tokens.syncAccent,
-                            modifier = Modifier.size(if (metrics.isTablet) 15.dp else 13.dp)
-                        )
-                        Text(
-                            text = chip.previewText,
-                            style = if (chip.category == ClipboardCategory.CODE) {
-                                MaterialTheme.typography.labelSmall
-                            } else {
-                                MaterialTheme.typography.labelMedium
-                            },
-                            color = lerp(tokens.onKeycapStandard, tokens.onKeycapPressed, chipPressProgress.value),
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
+                ClipChip(
+                    entity = chip.entity,
+                    category = chip.category,
+                    isTabletSource = chip.isTabletSource,
+                    previewText = chip.previewText,
+                    chipHeight = chipHeight,
+                    touchSlopPx = touchSlopPx,
+                    metrics = metrics,
+                    onTap = { currentClipTap(it) }
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun ClipChip(
+    entity: ClipboardEntity,
+    category: ClipboardCategory,
+    isTabletSource: Boolean,
+    previewText: String,
+    chipHeight: Dp,
+    touchSlopPx: Float,
+    metrics: AdaptiveKeyboardMetrics,
+    onTap: (ClipboardEntity) -> Unit
+) {
+    val tokens = LocalKetomTokens.current
+    val anim = rememberKetomPressAnim(tokens.keyTouchAnimationsEnabled)
+    val latestEntity by rememberUpdatedState(entity)
+    val currentOnTap by rememberUpdatedState(onTap)
+
+    KetomPressSurface(
+        anim = anim,
+        restColor = tokens.keycapStandard,
+        pressedColor = tokens.keycapPressed,
+        shape = RoundedCornerShape(12.dp),
+        pressedScale = 0.95f,
+        border = BorderStroke(
+            1.dp,
+            if (entity.isPinned) tokens.syncAccent.copy(alpha = 0.65f) else tokens.keycapBorder
+        ),
+        modifier = Modifier
+            .height(chipHeight)
+            .testTag("clipboard_chip_${entity.id}")
+            .onScrollSafeInstantTap(
+                key = "${entity.id}_${entity.updatedAtMillis}",
+                touchSlopPx = touchSlopPx,
+                onPressedChange = anim::setPressed,
+                onTap = { currentOnTap(latestEntity) }
+            )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = if (metrics.isTablet) 14.dp else 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = when (category) {
+                    ClipboardCategory.LINK -> Icons.Default.Link
+                    ClipboardCategory.CODE -> Icons.Default.Code
+                    ClipboardCategory.ADDRESS -> Icons.Default.LocationOn
+                    ClipboardCategory.TEXT ->
+                        if (isTabletSource) Icons.Default.TabletAndroid else Icons.Default.PhoneAndroid
+                },
+                contentDescription = category.label,
+                tint = tokens.syncAccent,
+                modifier = Modifier.size(if (metrics.isTablet) 15.dp else 13.dp)
+            )
+            Text(
+                text = previewText,
+                style = if (category == ClipboardCategory.CODE) {
+                    MaterialTheme.typography.labelSmall
+                } else {
+                    MaterialTheme.typography.labelMedium
+                },
+                color = tokens.onKeycapStandard,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
