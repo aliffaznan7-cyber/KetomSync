@@ -286,6 +286,19 @@ class KetomKeyboardController(
     private var possiblyHasSelection = true
     @Volatile
     private var isIncognitoActive = false
+
+    // Phase 3: true while the focused field is private (password / NO_PERSONALIZED_LEARNING). Never persisted.
+    @Volatile
+    private var forcedIncognito = false
+    private val effectiveIncognito: Boolean get() = isIncognitoActive || forcedIncognito
+
+    // Phase 3: bumped (under cacheLock) on every preceding-text-cache mutation so a slow warm read
+    // can never overwrite newer edits.
+    private var cacheEpoch = 0L
+
+    // Phase 3: Main-thread-only tracker that tells our own edits apart from external cursor jumps.
+    private val selectionTracker = SelectionTracker()
+    private var externalRefreshJob: Job? = null
     @Volatile
     private var previousTypingLayer: KeyboardLayer = KeyboardLayer.ALPHA
 
@@ -611,9 +624,10 @@ class KetomKeyboardController(
      * Lifecycle hook when the IME window is shown: clears expired undo items and expired
      * quick-paste chips, invalidates stale preceding text cache, and warms cache off Main Thread.
      */
-    fun onImeShown(autoCapEnabled: Boolean) {
+    fun onImeShown(autoCapEnabled: Boolean, initialSelEnd: Int = -1) {
         checkUndoExpiration()
         pruneExpiredClipChips()
+        selectionTracker.reset(initialSelEnd)
         invalidateTextCache()
         warmTextCacheAsync(autoCapEnabled)
     }
@@ -640,6 +654,8 @@ class KetomKeyboardController(
         removedNoticeJob = null
         cacheWarmJob?.cancel()
         cacheWarmJob = null
+        externalRefreshJob?.cancel()
+        externalRefreshJob = null
         chipPrepJob?.cancel()
         chipPrepJob = null
         snippetPrepJob?.cancel()
@@ -852,6 +868,7 @@ class KetomKeyboardController(
      */
     fun invalidateTextCache() {
         synchronized(cacheLock) {
+            cacheEpoch++
             isCacheValid = false
             cacheMayBeTruncated = false
             possiblyHasSelection = true
@@ -867,16 +884,24 @@ class KetomKeyboardController(
      */
     fun warmTextCacheAsync(autoCapEnabled: Boolean) {
         cacheWarmJob?.cancel()
+        val epochAtStart = synchronized(cacheLock) { cacheEpoch }
         cacheWarmJob = scope.launch(ioDispatcher) {
             val snapshot = bridge.getTextBeforeCursor(MAX_TEXT_CACHE_CHARS)
             withContext(mainDispatcher) {
-                synchronized(cacheLock) {
-                    precedingTextCache.setLength(0)
-                    precedingTextCache.append(snapshot)
-                    isCacheValid = true
-                    cacheMayBeTruncated = snapshot.length >= MAX_TEXT_CACHE_CHARS
-                    possiblyHasSelection = true
+                val installed = synchronized(cacheLock) {
+                    if (cacheEpoch != epochAtStart) {
+                        // A keystroke, invalidation or hydrate happened during the Binder read: snapshot is stale.
+                        false
+                    } else {
+                        precedingTextCache.setLength(0)
+                        precedingTextCache.append(snapshot)
+                        isCacheValid = true
+                        cacheMayBeTruncated = snapshot.length >= MAX_TEXT_CACHE_CHARS
+                        possiblyHasSelection = true
+                        true
+                    }
                 }
+                if (!installed) return@withContext
                 predictionsInvalidated = true
                 if (autoCapEnabled && _state.value.shiftMode != ShiftMode.CAPS_LOCK) {
                     val shouldCap = shouldAutoCapitalize(snapshot)
@@ -887,6 +912,35 @@ class KetomKeyboardController(
                 refreshPredictionsAsync(autoCapEnabled)
             }
         }
+    }
+
+    /**
+     * Phase 3: call from InputMethodService.onUpdateSelection (Main thread). Own edits are recognised by
+     * [SelectionTracker]; anything else (tap-to-move cursor, app-side edit, paste elsewhere) invalidates the
+     * preceding-text cache and, after a short debounce, re-warms it off Main.
+     */
+    fun onSystemSelectionUpdate(newSelStart: Int, newSelEnd: Int, autoCapEnabled: Boolean) {
+        val external = selectionTracker.onSystemSelection(newSelStart, newSelEnd)
+        if (newSelStart >= 0 && newSelEnd >= 0 && newSelStart != newSelEnd) {
+            synchronized(cacheLock) { possiblyHasSelection = true }
+        }
+        if (!external) return
+        invalidateTextCache()
+        externalRefreshJob?.cancel()
+        externalRefreshJob = scope.launch {
+            delay(EXTERNAL_SELECTION_REFRESH_DEBOUNCE_MS)
+            warmTextCacheAsync(autoCapEnabled)
+        }
+    }
+
+    /**
+     * Phase 3: forces incognito semantics (no learning, no recents) while a private field is focused,
+     * without the exit side effects of [setIncognitoMode].
+     */
+    fun setForcedIncognito(forced: Boolean) {
+        if (forcedIncognito == forced) return
+        forcedIncognito = forced
+        predictionsInvalidated = true
     }
 
     /**
@@ -908,7 +962,7 @@ class KetomKeyboardController(
     fun onKeyTap(
         rawLabel: String,
         autoCapEnabled: Boolean,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ): String {
         finishPendingBackspaceRepeatSessionIfActive()
         lastGlideSwapLength = 0
@@ -956,7 +1010,7 @@ class KetomKeyboardController(
         replacedText: String,
         alternateText: String,
         autoCapEnabled: Boolean,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ) {
         commitAlternateKeyReplacement(
             replacedText = replacedText,
@@ -975,7 +1029,7 @@ class KetomKeyboardController(
         replacedText: String,
         alternateText: String,
         autoCapEnabled: Boolean,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ) {
         commitAlternateKeyReplacement(
             replacedText = replacedText,
@@ -1014,7 +1068,7 @@ class KetomKeyboardController(
     fun onKeyBurstRepeatStep(
         rawLabel: String,
         autoCapEnabled: Boolean,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ) {
         lastGlideSwapLength = 0
         val currentState = _state.value
@@ -1045,7 +1099,7 @@ class KetomKeyboardController(
 
     fun onEnterTap(
         autoCapEnabled: Boolean,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ) {
         finishPendingBackspaceRepeatSessionIfActive()
         lastGlideSwapLength = 0
@@ -1116,7 +1170,7 @@ class KetomKeyboardController(
     fun onEmojiTap(
         emoji: String,
         autoCapEnabled: Boolean,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ) {
         finishPendingBackspaceRepeatSessionIfActive()
         lastGlideSwapLength = 0
@@ -1144,7 +1198,7 @@ class KetomKeyboardController(
      */
     fun onOtpTap(
         autoCapEnabled: Boolean,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ) {
         val otp = detectedOtp.value ?: return
         finishPendingBackspaceRepeatSessionIfActive()
@@ -1169,7 +1223,7 @@ class KetomKeyboardController(
     fun onPredictionTap(
         prediction: WordPrediction,
         autoCapEnabled: Boolean,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ) {
         finishPendingBackspaceRepeatSessionIfActive()
         if (lastGlideSwapLength > 0) {
@@ -1355,7 +1409,7 @@ class KetomKeyboardController(
         geometry: GlideKeyboardGeometry,
         points: List<GlidePoint>,
         autoCapEnabled: Boolean,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ) {
         synchronized(glideThrottleLock) {
             pendingGlideGeometry = null
@@ -1477,7 +1531,7 @@ class KetomKeyboardController(
     fun onPredictionLongPressRemove(
         word: String,
         autoCapEnabled: Boolean = true,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ) {
         emitHaptic(0.75f)
         scope.launch(computeDispatcher) {
@@ -1791,7 +1845,7 @@ class KetomKeyboardController(
      */
     fun onSpacebarPullDownQuickAction(
         autoCapEnabled: Boolean,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ): String? {
         val topPrediction = _predictions.value.firstOrNull()
         if (topPrediction != null) {
@@ -1812,7 +1866,7 @@ class KetomKeyboardController(
 
     fun onSpacebarTapCommit(
         autoCapEnabled: Boolean,
-        isIncognito: Boolean = isIncognitoActive
+        isIncognito: Boolean = effectiveIncognito
     ) {
         finishPendingBackspaceRepeatSessionIfActive()
         lastGlideSwapLength = 0
@@ -2104,6 +2158,7 @@ class KetomKeyboardController(
     private fun hydratePrecedingTextCacheFromBridge(maxLength: Int): String {
         val snapshot = bridge.getTextBeforeCursor(MAX_TEXT_CACHE_CHARS)
         synchronized(cacheLock) {
+            cacheEpoch++
             precedingTextCache.setLength(0)
             precedingTextCache.append(snapshot)
             isCacheValid = true
@@ -2116,7 +2171,9 @@ class KetomKeyboardController(
 
     private fun appendToPrecedingCache(text: String) {
         if (text.isEmpty()) return
+        selectionTracker.onOwnEdit(text.length)
         synchronized(cacheLock) {
+            cacheEpoch++
             possiblyHasSelection = false
             if (!isCacheValid) return
             precedingTextCache.append(text)
@@ -2130,7 +2187,9 @@ class KetomKeyboardController(
 
     private fun removeFromPrecedingCacheTail(charCount: Int) {
         if (charCount <= 0) return
+        selectionTracker.onOwnEdit(-charCount)
         synchronized(cacheLock) {
+            cacheEpoch++
             possiblyHasSelection = false
             if (!isCacheValid) return
             val removeCount = minOf(charCount, precedingTextCache.length)
@@ -2470,3 +2529,5 @@ class KetomKeyboardController(
         }
     }
 }
+
+private const val EXTERNAL_SELECTION_REFRESH_DEBOUNCE_MS = 120L

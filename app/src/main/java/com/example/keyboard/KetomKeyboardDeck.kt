@@ -733,7 +733,8 @@ fun KetomKeyboardDeck(
     decorLeftInsetPx: Int = 0,
     decorRightInsetPx: Int = 0,
     decorTopInsetPx: Int = 0,
-    onFloatingTouchableBoundsChanged: ((android.graphics.Rect) -> Unit)? = null
+    onFloatingTouchableBoundsChanged: ((android.graphics.Rect) -> Unit)? = null,
+    onFloatingGestureActiveChanged: ((Boolean) -> Unit)? = null
 ) {
     val phoneHeightScale by controller.phoneHeightScaleFlow.collectAsStateWithLifecycle()
     val tabletHeightScale by controller.tabletHeightScaleFlow.collectAsStateWithLifecycle()
@@ -757,8 +758,7 @@ fun KetomKeyboardDeck(
         settings.floatingWidthDp,
         settings.floatingHeightDp,
         settings.floatingOffsetX,
-        settings.floatingOffsetY,
-        isFloatingGestureActive
+        settings.floatingOffsetY
     ) {
         if (!isFloatingGestureActive) {
             liveFloatingWidthDp.floatValue = settings.floatingWidthDp
@@ -845,7 +845,7 @@ fun KetomKeyboardDeck(
         } else null
 
         val floatingEdgeMarginDp = 6.dp
-        val floatingCornerGutterDp = 12.dp
+        val floatingCornerGutterDp = if (isTabletScreenWidth) 22.dp else 18.dp
         val hasBoundedFloatingViewport = isFloating && constraints.hasBoundedHeight
         val floatingSafeHeightDp = if (hasBoundedFloatingViewport) {
             (maxHeight - topInsetDp - bottomInsetDp - floatingEdgeMarginDp * 2f).coerceAtLeast(210.dp)
@@ -1030,6 +1030,12 @@ fun KetomKeyboardDeck(
                 val currentOnBoundsChanged by rememberUpdatedState(onFloatingTouchableBoundsChanged)
                 val currentOnUpdateOffset by rememberUpdatedState(onUpdateFloatingOffset)
                 val currentOnUpdateSize by rememberUpdatedState(onUpdateFloatingSize)
+                val currentOnGestureActive by rememberUpdatedState(onFloatingGestureActiveChanged)
+                // [0]=startWidthDp [1]=startHeightDp [2]=startOffsetX [3]=startOffsetY [4]=totalDx [5]=totalDy
+                val gestureBase = remember { FloatArray(6) }
+                DisposableEffect(Unit) {
+                    onDispose { if (isFloatingGestureActive) currentOnGestureActive?.invoke(false) }
+                }
 
                 val latestEffectiveWidthDp by rememberUpdatedState(effectiveFloatingWidthDp)
                 val latestEffectiveHeightDp by rememberUpdatedState(effectiveFloatingHeightDp)
@@ -1056,19 +1062,41 @@ fun KetomKeyboardDeck(
                     }
                 }
 
-                val onBottomDragStart = remember(syncStartFloatingState) {
+                // Shared by bottom-bar drag and corner resize: snapshot START geometry, zero the TOTAL delta.
+                val beginGesture = remember(syncStartFloatingState) {
                     {
                         syncStartFloatingState()
+                        gestureBase[0] = liveFloatingWidthDp.floatValue
+                        gestureBase[1] = liveFloatingHeightDp.floatValue
+                        gestureBase[2] = liveFloatingOffsetX.floatValue
+                        gestureBase[3] = liveFloatingOffsetY.floatValue
+                        gestureBase[4] = 0f
+                        gestureBase[5] = 0f
                         isFloatingGestureActive = true
+                        currentOnGestureActive?.invoke(true)
+                    }
+                }
+                val endGesture = remember {
+                    {
+                        isFloatingGestureActive = false
+                        currentOnGestureActive?.invoke(false)
+                    }
+                }
+
+                val onBottomDragStart = remember(beginGesture) {
+                    {
+                        beginGesture()
                         isDraggingBottomHandle = true
                     }
                 }
                 val onBottomDragDelta = remember(density, extraChromeWidthPx) {
                     { dxPx: Float, dyPx: Float ->
-                        val wrapperW = latestEffectiveWidthDp * density.density + extraChromeWidthPx
+                        gestureBase[4] += dxPx
+                        gestureBase[5] += dyPx
+                        val wrapperW = gestureBase[0] * density.density + extraChromeWidthPx
                         val clamped = FloatingKeyboardGeometry.clampOffset(
-                            offsetX = liveFloatingOffsetX.floatValue + dxPx,
-                            offsetY = liveFloatingOffsetY.floatValue + dyPx,
+                            offsetX = gestureBase[2] + gestureBase[4],
+                            offsetY = gestureBase[3] + gestureBase[5],
                             viewportWidthPx = latestViewportW,
                             viewportHeightPx = latestViewportH,
                             wrapperWidthPx = wrapperW,
@@ -1078,10 +1106,10 @@ fun KetomKeyboardDeck(
                         liveFloatingOffsetY.floatValue = clamped.offsetY
                     }
                 }
-                val onBottomDragFinish = remember {
+                val onBottomDragFinish = remember(endGesture) {
                     {
                         isDraggingBottomHandle = false
-                        isFloatingGestureActive = false
+                        endGesture()
                         currentOnUpdateOffset(
                             liveFloatingOffsetX.floatValue,
                             liveFloatingOffsetY.floatValue
@@ -1156,20 +1184,21 @@ fun KetomKeyboardDeck(
                                 touchSize = cornerTouchSize,
                                 modifier = Modifier.align(cornerAlignment),
                                 onCornerDragStart = {
-                                    syncStartFloatingState()
-                                    isFloatingGestureActive = true
+                                    beginGesture()
                                     activeResizeCorner = corner
                                 },
                                 onCornerDragDelta = { dxPx, dyPx ->
+                                    gestureBase[4] += dxPx
+                                    gestureBase[5] += dyPx
                                     val resized = FloatingKeyboardGeometry.resizeFromCorner(
                                         corner = corner,
-                                        deltaXPx = dxPx,
-                                        deltaYPx = dyPx,
+                                        deltaXPx = gestureBase[4],
+                                        deltaYPx = gestureBase[5],
                                         density = density.density,
-                                        currentWidthDp = liveFloatingWidthDp.floatValue,
-                                        currentHeightDp = liveFloatingHeightDp.floatValue,
-                                        currentOffsetX = liveFloatingOffsetX.floatValue,
-                                        currentOffsetY = liveFloatingOffsetY.floatValue,
+                                        currentWidthDp = gestureBase[0],
+                                        currentHeightDp = gestureBase[1],
+                                        currentOffsetX = gestureBase[2],
+                                        currentOffsetY = gestureBase[3],
                                         extraChromeWidthPx = extraChromeWidthPx,
                                         extraChromeHeightPx = extraChromeHeightPx,
                                         viewportWidthPx = latestViewportW,
@@ -1183,7 +1212,7 @@ fun KetomKeyboardDeck(
                                 },
                                 onCornerDragFinish = {
                                     activeResizeCorner = null
-                                    isFloatingGestureActive = false
+                                    endGesture()
                                     currentOnUpdateSize(
                                         liveFloatingWidthDp.floatValue,
                                         liveFloatingHeightDp.floatValue

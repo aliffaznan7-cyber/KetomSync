@@ -1,0 +1,376 @@
+// =====================================================================================
+// PHASE 5 — Glide / dictionary performance. Anchored edits (NOT standalone files) for
+//   PredictionEngine.kt (class UserDictionary)  : edits D1–D5
+//   GlideTypingEngine.kt (class GlideTypingEngine): edit  G1 (replace one function + 2 small additions)
+// Every FIND is copied verbatim from the Project copies. Phase 3 edits P1–P3 (saveLock) are independent and untouched.
+//
+// WHAT THIS FIXES
+//   1. Every learned word used to null the WHOLE glide vocabulary, so the next glide rebuilt every baseline entry
+//      (allocating deduplicateLetters strings) while holding `lock`. Baseline entries are now cached separately and
+//      only rebuilt when the baseline itself changes (load / removing a baseline word / un-suppressing one).
+//      Learning a word now only refreshes the small learned list (<= 2500 entries).
+//   2. rankCandidates scanned the full vocabulary per touch-up. Baseline entries are bucketed by first letter, and
+//      only buckets whose key lies within the existing endpoint tolerance of the finger start are visited.
+//      The per-entry checks are unchanged, so candidates and scores are identical to before.
+//   3. Full sortByDescending of all candidates replaced by a bounded top-K insertion (limit + 4 slack).
+//
+// INTEGRATION MANIFEST
+//   New files (create)  : GlideVocabularyTest.kt  (app/src/test/java/com/example/keyboard/)
+//   Edit in place       : PredictionEngine.kt (D1–D5), GlideTypingEngine.kt (G1)
+//   Untouched           : everything from Phases 1–4 (controller, deck, floating geometry, SelectionTracker, ...)
+//
+// CONTRACT CHANGE (the only one)
+//   UserDictionary.GlideVocabularySnapshot is now
+//       (learned, learnedKeys, baselineByFirstLetter, previousWordBigrams)
+//   and still exposes `entries` (lazy, merged, de-duplicated) so any other reader keeps compiling.
+//   GlideTypingEngine is the consumer that uses the buckets directly.
+//
+// VERIFY BEFORE BUILD
+//   1. Nothing else constructs GlideVocabularySnapshot(entries = ..., previousWordBigrams = ...) (only getGlideVocabulary does here).
+//   2. No other code touches `cachedGlideEntries` (it is removed).
+//   3. Nothing was compiled or run (no kotlinc/network in my sandbox). Run GlideVocabularyTest.
+// =====================================================================================
+
+
+// ───────────────────────── PredictionEngine.kt (class UserDictionary) ─────────────────────────
+
+// D1. FIND —
+//     private var cachedGlideEntries: List<GlideVocabEntry>? = null
+// REPLACE WITH:
+    // Glide vocabulary caches (guarded by `lock`). Baseline buckets survive learning; learned list is cheap to rebuild.
+    private var cachedBaselineBuckets: Map<Char, List<GlideVocabEntry>>? = null
+    private var cachedLearnedEntries: List<GlideVocabEntry>? = null
+    private var cachedLearnedKeys: Set<String>? = null
+
+// D2. FIND (end of loadFromPersistence) —
+//                 targetMap.forEach { (target, count) ->
+//                     destMap[target] = maxOf(destMap[target] ?: 0, count)
+//                 }
+//             }
+//             cachedGlideEntries = null
+// REPLACE the last line only:
+            cachedBaselineBuckets = null
+            cachedLearnedEntries = null
+            cachedLearnedKeys = null
+
+// D3a. FIND (recordWord, first line inside synchronized) —
+//             suppressedBaseline.remove(lower)
+//             val existing = learnedWords[lower]
+// REPLACE WITH:
+            // Un-suppressing a baseline word changes the baseline buckets; ordinary learning does not.
+            if (suppressedBaseline.remove(lower) && baselineWords.containsKey(lower)) {
+                cachedBaselineBuckets = null
+            }
+            val existing = learnedWords[lower]
+
+// D3b. FIND (end of recordWord) —
+//             cachedGlideEntries = null
+//         }
+//
+//         scheduleBackgroundSave(scope)
+// REPLACE WITH:
+            cachedLearnedEntries = null
+            cachedLearnedKeys = null
+        }
+
+        scheduleBackgroundSave(scope)
+
+// D4. FIND (removeWord) —
+//             if (hadLearned || hadBaseline) {
+//                 cachedGlideEntries = null
+//             }
+// REPLACE WITH:
+            if (hadLearned) {
+                cachedLearnedEntries = null
+                cachedLearnedKeys = null
+            }
+            if (hadBaseline) {
+                cachedBaselineBuckets = null
+            }
+
+// D5. REPLACE `getGlideVocabulary`, `buildGlideEntriesLocked`, and `data class GlideVocabularySnapshot`
+//     (keep `data class GlideVocabEntry` exactly as is) with:
+    fun getGlideVocabulary(previousWord: String?): GlideVocabularySnapshot {
+        val lowerPrev = previousWord?.let { sanitizeWord(it)?.lowercase() }
+        return synchronized(lock) {
+            val baseline = cachedBaselineBuckets ?: buildBaselineBucketsLocked().also {
+                cachedBaselineBuckets = it
+            }
+            var learned = cachedLearnedEntries
+            var learnedKeys = cachedLearnedKeys
+            if (learned == null || learnedKeys == null) {
+                val built = buildLearnedEntriesLocked()
+                learned = built
+                learnedKeys = HashSet<String>(built.size * 2).also { keys -> built.forEach { keys.add(it.lowerWord) } }
+                cachedLearnedEntries = learned
+                cachedLearnedKeys = learnedKeys
+            }
+            // Bigram maps are mutated under `lock`, so a (tiny) per-call copy stays; it is NOT the hot cost.
+            val prevBigrams = if (lowerPrev != null) {
+                bigrams[lowerPrev]?.let { HashMap(it) } ?: emptyMap()
+            } else {
+                emptyMap()
+            }
+            GlideVocabularySnapshot(
+                learned = learned,
+                learnedKeys = learnedKeys,
+                baselineByFirstLetter = baseline,
+                previousWordBigrams = prevBigrams
+            )
+        }
+    }
+
+    private fun buildLearnedEntriesLocked(): List<GlideVocabEntry> {
+        val entries = ArrayList<GlideVocabEntry>(learnedWords.size)
+        for ((lower, record) in learnedWords) {
+            if (suppressedBaseline.contains(lower)) continue
+            if (!isAllAsciiOrLetters(lower) || lower.length < 2) continue
+            entries.add(
+                GlideVocabEntry(
+                    canonicalWord = record.word,
+                    lowerWord = lower,
+                    dedupLetters = deduplicateLetters(lower),
+                    baseRank = baselineWords[lower] ?: 0,
+                    learnedFrequency = record.frequency,
+                    lastUsedMillis = record.lastUsedMillis,
+                    isLearned = true
+                )
+            )
+        }
+        return entries
+    }
+
+    /** Baseline words grouped by first letter (== first deduplicated letter). Includes words that are also learned;
+     *  the engine skips those via [GlideVocabularySnapshot.learnedKeys]. */
+    private fun buildBaselineBucketsLocked(): Map<Char, List<GlideVocabEntry>> {
+        val buckets = HashMap<Char, ArrayList<GlideVocabEntry>>(32)
+        for ((lower, priorRank) in baselineWords) {
+            if (suppressedBaseline.contains(lower)) continue
+            if (!isAllAsciiOrLetters(lower) || lower.length < 2) continue
+            buckets.getOrPut(lower[0]) { ArrayList(256) }.add(
+                GlideVocabEntry(
+                    canonicalWord = lower,
+                    lowerWord = lower,
+                    dedupLetters = deduplicateLetters(lower),
+                    baseRank = priorRank,
+                    learnedFrequency = 0,
+                    lastUsedMillis = 0L,
+                    isLearned = false
+                )
+            )
+        }
+        return buckets
+    }
+
+    data class GlideVocabularySnapshot(
+        val learned: List<GlideVocabEntry>,
+        val learnedKeys: Set<String>,
+        val baselineByFirstLetter: Map<Char, List<GlideVocabEntry>>,
+        val previousWordBigrams: Map<String, Int>
+    ) {
+        /** Merged, de-duplicated view (learned first). Compatibility only; not used on the hot path. */
+        val entries: List<GlideVocabEntry> by lazy(LazyThreadSafetyMode.NONE) {
+            val out = ArrayList<GlideVocabEntry>(learned.size + baselineByFirstLetter.values.sumOf { it.size })
+            out.addAll(learned)
+            for (bucket in baselineByFirstLetter.values) {
+                for (e in bucket) if (e.lowerWord !in learnedKeys) out.add(e)
+            }
+            out
+        }
+    }
+
+
+// ───────────────────────── GlideTypingEngine.kt ─────────────────────────
+
+// G1a. REPLACE the whole function `fun rankCandidates(...)` (keep `rankCandidatesAsync` as is) with:
+    fun rankCandidates(
+        geometry: GlideKeyboardGeometry,
+        trajectory: List<GlidePoint>,
+        previousWord: String?,
+        capitalizeFirst: Boolean,
+        allCaps: Boolean,
+        limit: Int = 3
+    ): List<WordPrediction> {
+        if (trajectory.size < 2 || geometry.keys.isEmpty() || limit <= 0) return emptyList()
+
+        val firstRaw = trajectory.first()
+        val lastRaw = trajectory.last()
+        val totalArcPx = computePolylineLength(trajectory)
+        if (totalArcPx < geometry.avgKeyWidth * 0.45f) return emptyList()
+
+        val scratch = scratchThreadLocal.get() ?: GlideScratchBuffers()
+        val resampledX = scratch.resampledX
+        val resampledY = scratch.resampledY
+        resamplePolyline(trajectory, RESAMPLE_POINTS, scratch, resampledX, resampledY)
+
+        val normFingerX = scratch.normFingerX
+        val normFingerY = scratch.normFingerY
+        normalizeShape(resampledX, resampledY, geometry.avgKeySpan, normFingerX, normFingerY)
+
+        val vocabSnapshot = dictionary.getGlideVocabulary(previousWord)
+        if (vocabSnapshot.learned.isEmpty() && vocabSnapshot.baselineByFirstLetter.isEmpty()) return emptyList()
+
+        val nowMillis = System.currentTimeMillis()
+        val avgSpan = geometry.avgKeySpan
+        val maxEndpointDist = avgSpan * MAX_ENDPOINT_KEYS
+        val keep = limit + TOP_K_SLACK
+        val top = ArrayList<ScoredGlideCandidate>(keep + 1)
+
+        val idealRawX = scratch.idealRawX
+        val idealRawY = scratch.idealRawY
+        val idealResX = scratch.idealResX
+        val idealResY = scratch.idealResY
+        val normIdealX = scratch.normIdealX
+        val normIdealY = scratch.normIdealY
+        val dtwPrevRow = scratch.dtwPrevRow
+        val dtwCurrRow = scratch.dtwCurrRow
+        val invArcDenom = 1f / (avgSpan * 3.5f).coerceAtLeast(1f)
+
+        // Sources: learned list (index 0) + only the baseline buckets whose first key is within endpoint tolerance
+        // of the finger start (same test the per-entry loop applies, hoisted to once per letter).
+        val sources = ArrayList<List<UserDictionary.GlideVocabEntry>>(8)
+        sources.add(vocabSnapshot.learned)
+        for ((letter, bucket) in vocabSnapshot.baselineByFirstLetter) {
+            val key = geometry.keys[letter] ?: continue
+            val dx = firstRaw.x - key.centerX
+            val dy = firstRaw.y - key.centerY
+            if (abs(dx) > maxEndpointDist || abs(dy) > maxEndpointDist) continue
+            if (fastDist(dx, dy) / avgSpan > MAX_ENDPOINT_KEYS) continue
+            sources.add(bucket)
+        }
+        val learnedKeys = vocabSnapshot.learnedKeys
+        val bigramMap = vocabSnapshot.previousWordBigrams
+
+        for (sIdx in sources.indices) {
+            val entries = sources[sIdx]
+            val isBaselineBucket = sIdx > 0
+            for (eIdx in entries.indices) {
+                val entry = entries[eIdx]
+                val lower = entry.lowerWord
+                val dedup = entry.dedupLetters
+                if (lower.length < 2 || lower.length > MAX_WORD_LETTERS || dedup.length < 2) continue
+
+                val firstCoord = geometry.keys[dedup[0]] ?: continue
+                val lastCoord = geometry.keys[dedup[dedup.length - 1]] ?: continue
+
+                val startDx = firstRaw.x - firstCoord.centerX
+                val startDy = firstRaw.y - firstCoord.centerY
+                if (abs(startDx) > maxEndpointDist || abs(startDy) > maxEndpointDist) continue
+                val startDistNorm = fastDist(startDx, startDy) / avgSpan
+                if (startDistNorm > MAX_ENDPOINT_KEYS) continue
+
+                val endDx = lastRaw.x - lastCoord.centerX
+                val endDy = lastRaw.y - lastCoord.centerY
+                if (abs(endDx) > maxEndpointDist || abs(endDy) > maxEndpointDist) continue
+                val endDistNorm = fastDist(endDx, endDy) / avgSpan
+                if (endDistNorm > MAX_ENDPOINT_KEYS) continue
+
+                // A baseline word that is also learned is scored once, via its learned entry.
+                if (isBaselineBucket && learnedKeys.contains(lower)) continue
+
+                val keySeqLen = dedup.length
+                var missingKey = false
+                for (idx in 0 until keySeqLen) {
+                    val coord = geometry.keys[dedup[idx]]
+                    if (coord == null) {
+                        missingKey = true
+                        break
+                    }
+                    idealRawX[idx] = coord.centerX
+                    idealRawY[idx] = coord.centerY
+                }
+                if (missingKey) continue
+
+                val dtwAvgNorm = computeMonotonicDtw(
+                    sampleX = resampledX,
+                    sampleY = resampledY,
+                    sampleCount = RESAMPLE_POINTS,
+                    targetX = idealRawX,
+                    targetY = idealRawY,
+                    targetCount = keySeqLen,
+                    prevRowBuf = dtwPrevRow,
+                    currRowBuf = dtwCurrRow
+                ) / avgSpan
+                if (dtwAvgNorm > MAX_DTW_ERROR_KEYS) continue
+
+                resampleFloatArrays(
+                    srcX = idealRawX,
+                    srcY = idealRawY,
+                    srcCount = keySeqLen,
+                    targetCount = RESAMPLE_POINTS,
+                    cumDistBuf = scratch.cumDist,
+                    outX = idealResX,
+                    outY = idealResY
+                )
+                normalizeShape(idealResX, idealResY, avgSpan, normIdealX, normIdealY)
+                var shapeSum = 0f
+                for (k in 0 until RESAMPLE_POINTS) {
+                    shapeSum += fastDist(normFingerX[k] - normIdealX[k], normFingerY[k] - normIdealY[k])
+                }
+                val shapeDistNorm = shapeSum / RESAMPLE_POINTS
+
+                val idealArcPx = computeArrayLength(idealRawX, idealRawY, keySeqLen)
+                val arcDiffNorm = abs(totalArcPx - idealArcPx) * invArcDenom
+
+                val combinedError = (0.48f * dtwAvgNorm) +
+                    (0.24f * shapeDistNorm) +
+                    (0.16f * startDistNorm) +
+                    (0.20f * endDistNorm) +
+                    (0.08f * arcDiffNorm)
+                if (combinedError > MAX_COMBINED_ERROR) continue
+
+                val spatialScore = ((2.25f - combinedError) * 560f).roundToInt()
+
+                val learnedBoost = if (entry.isLearned) {
+                    val ageHours = ((nowMillis - entry.lastUsedMillis).coerceAtLeast(0L)) / 3_600_000L
+                    val recencyBonus = (75 - ageHours.toInt()).coerceIn(0, 75)
+                    260 + entry.learnedFrequency * 48 + recencyBonus
+                } else {
+                    0
+                }
+                val bigramBoost = if (bigramMap.isNotEmpty()) (bigramMap[lower] ?: 0) * 95 else 0
+                val baselinePrior = (entry.baseRank / 3).coerceAtLeast(0)
+                val doubleLetterBonus = if (lower.length > keySeqLen && entry.isLearned) 15 else 0
+
+                val finalScore = spatialScore + learnedBoost + bigramBoost + baselinePrior + doubleLetterBonus
+
+                // Bounded top-K: skip allocation when it cannot make the cut (ties keep the earlier entry).
+                if (top.size >= keep && finalScore <= top[top.size - 1].score) continue
+                var at = top.size
+                while (at > 0 && finalScore > top[at - 1].score) at--
+                top.add(at, ScoredGlideCandidate(entry.canonicalWord, entry.isLearned, finalScore))
+                if (top.size > keep) top.removeAt(top.size - 1)
+            }
+        }
+
+        if (top.isEmpty()) return emptyList()
+
+        val topResults = ArrayList<WordPrediction>(min(limit, top.size))
+        val seenLower = HashSet<String>(limit * 2)
+        for (i in top.indices) {
+            val candidate = top[i]
+            val lowerKey = candidate.canonicalWord.lowercase()
+            if (!seenLower.add(lowerKey)) continue
+            val display = when {
+                allCaps -> candidate.canonicalWord.uppercase()
+                capitalizeFirst -> formatLeadingTitleCase(candidate.canonicalWord)
+                else -> candidate.canonicalWord
+            }
+            topResults.add(
+                WordPrediction(
+                    word = candidate.canonicalWord,
+                    displayWord = display,
+                    isLearned = candidate.isLearned,
+                    score = candidate.score
+                )
+            )
+            if (topResults.size >= limit) break
+        }
+        return topResults
+    }
+
+// G1b. FIND (companion object constants) —
+//         private const val MAX_COMBINED_ERROR = 1.95f
+// REPLACE WITH:
+        private const val MAX_COMBINED_ERROR = 1.95f
+        private const val TOP_K_SLACK = 4

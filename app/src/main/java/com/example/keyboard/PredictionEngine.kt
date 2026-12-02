@@ -286,8 +286,13 @@ class UserDictionary(
     private val suppressedBaseline = HashSet<String>()
     private val bigrams = HashMap<String, HashMap<String, Int>>(128)
     private val coOccurrences = HashMap<String, HashMap<String, Int>>(128)
-    private var cachedGlideEntries: List<GlideVocabEntry>? = null
+    // Glide vocabulary caches (guarded by `lock`). Baseline buckets survive learning; learned list is cheap to rebuild.
+    private var cachedBaselineBuckets: Map<Char, List<GlideVocabEntry>>? = null
+    private var cachedLearnedEntries: List<GlideVocabEntry>? = null
+    private var cachedLearnedKeys: Set<String>? = null
     private var saveJob: Job? = null
+    // Guards saveJob only. Lock order is saveLock -> lock (never the reverse), so no deadlock with `lock`.
+    private val saveLock = Any()
 
     init {
         if (seedBaseline) {
@@ -363,7 +368,9 @@ class UserDictionary(
                     destMap[target] = maxOf(destMap[target] ?: 0, count)
                 }
             }
-            cachedGlideEntries = null
+            cachedBaselineBuckets = null
+            cachedLearnedEntries = null
+            cachedLearnedKeys = null
         }
     }
 
@@ -381,7 +388,10 @@ class UserDictionary(
         val cleanPrev = previousWord?.let { sanitizeWord(it)?.lowercase() }
 
         synchronized(lock) {
-            suppressedBaseline.remove(lower)
+            // Un-suppressing a baseline word changes the baseline buckets; ordinary learning does not.
+            if (suppressedBaseline.remove(lower) && baselineWords.containsKey(lower)) {
+                cachedBaselineBuckets = null
+            }
             val existing = learnedWords[lower]
             val nextFreq = (existing?.frequency ?: 0) + 1
             // Preserve user's preferred casing if they consistently capitalize a proper noun,
@@ -421,7 +431,8 @@ class UserDictionary(
                 }
                 trimCoOccurrencesIfNeededLocked()
             }
-            cachedGlideEntries = null
+            cachedLearnedEntries = null
+            cachedLearnedKeys = null
         }
 
         scheduleBackgroundSave(scope)
@@ -445,8 +456,12 @@ class UserDictionary(
             bigrams.remove(lower)
             coOccurrences.values.forEach { it.remove(lower) }
             coOccurrences.remove(lower)
-            if (hadLearned || hadBaseline) {
-                cachedGlideEntries = null
+            if (hadLearned) {
+                cachedLearnedEntries = null
+                cachedLearnedKeys = null
+            }
+            if (hadBaseline) {
+                cachedBaselineBuckets = null
             }
             hadLearned || hadBaseline
         }
@@ -458,8 +473,10 @@ class UserDictionary(
     }
 
     fun cancelPendingTasks() {
-        saveJob?.cancel()
-        saveJob = null
+        synchronized(saveLock) {
+            saveJob?.cancel()
+            saveJob = null
+        }
     }
 
     fun isLearnedWord(word: String): Boolean {
@@ -474,28 +491,38 @@ class UserDictionary(
     fun getGlideVocabulary(previousWord: String?): GlideVocabularySnapshot {
         val lowerPrev = previousWord?.let { sanitizeWord(it)?.lowercase() }
         return synchronized(lock) {
-            val entries = cachedGlideEntries ?: buildGlideEntriesLocked().also {
-                cachedGlideEntries = it
+            val baseline = cachedBaselineBuckets ?: buildBaselineBucketsLocked().also {
+                cachedBaselineBuckets = it
             }
-
+            var learned = cachedLearnedEntries
+            var learnedKeys = cachedLearnedKeys
+            if (learned == null || learnedKeys == null) {
+                val built = buildLearnedEntriesLocked()
+                learned = built
+                learnedKeys = HashSet<String>(built.size * 2).also { keys -> built.forEach { keys.add(it.lowerWord) } }
+                cachedLearnedEntries = learned
+                cachedLearnedKeys = learnedKeys
+            }
+            // Bigram maps are mutated under `lock`, so a (tiny) per-call copy stays; it is NOT the hot cost.
             val prevBigrams = if (lowerPrev != null) {
                 bigrams[lowerPrev]?.let { HashMap(it) } ?: emptyMap()
             } else {
                 emptyMap()
             }
-            GlideVocabularySnapshot(entries = entries, previousWordBigrams = prevBigrams)
+            GlideVocabularySnapshot(
+                learned = learned,
+                learnedKeys = learnedKeys,
+                baselineByFirstLetter = baseline,
+                previousWordBigrams = prevBigrams
+            )
         }
     }
 
-    private fun buildGlideEntriesLocked(): List<GlideVocabEntry> {
-        val entries = ArrayList<GlideVocabEntry>(baselineWords.size + learnedWords.size)
-        val seen = HashSet<String>(baselineWords.size + learnedWords.size)
-
-        // 1. User-learned words first so personal slang & custom terms are always included
+    private fun buildLearnedEntriesLocked(): List<GlideVocabEntry> {
+        val entries = ArrayList<GlideVocabEntry>(learnedWords.size)
         for ((lower, record) in learnedWords) {
             if (suppressedBaseline.contains(lower)) continue
             if (!isAllAsciiOrLetters(lower) || lower.length < 2) continue
-            seen.add(lower)
             entries.add(
                 GlideVocabEntry(
                     canonicalWord = record.word,
@@ -508,13 +535,17 @@ class UserDictionary(
                 )
             )
         }
+        return entries
+    }
 
-        // 2. Baseline vocabulary words not yet promoted to learnedWords
+    /** Baseline words grouped by first letter (== first deduplicated letter). Includes words that are also learned;
+     *  the engine skips those via [GlideVocabularySnapshot.learnedKeys]. */
+    private fun buildBaselineBucketsLocked(): Map<Char, List<GlideVocabEntry>> {
+        val buckets = HashMap<Char, ArrayList<GlideVocabEntry>>(32)
         for ((lower, priorRank) in baselineWords) {
             if (suppressedBaseline.contains(lower)) continue
-            if (!seen.add(lower)) continue
             if (!isAllAsciiOrLetters(lower) || lower.length < 2) continue
-            entries.add(
+            buckets.getOrPut(lower[0]) { ArrayList(256) }.add(
                 GlideVocabEntry(
                     canonicalWord = lower,
                     lowerWord = lower,
@@ -526,7 +557,7 @@ class UserDictionary(
                 )
             )
         }
-        return entries
+        return buckets
     }
 
     data class GlideVocabEntry(
@@ -540,9 +571,21 @@ class UserDictionary(
     )
 
     data class GlideVocabularySnapshot(
-        val entries: List<GlideVocabEntry>,
+        val learned: List<GlideVocabEntry>,
+        val learnedKeys: Set<String>,
+        val baselineByFirstLetter: Map<Char, List<GlideVocabEntry>>,
         val previousWordBigrams: Map<String, Int>
-    )
+    ) {
+        /** Merged, de-duplicated view (learned first). Compatibility only; not used on the hot path. */
+        val entries: List<GlideVocabEntry> by lazy(LazyThreadSafetyMode.NONE) {
+            val out = ArrayList<GlideVocabEntry>(learned.size + baselineByFirstLetter.values.sumOf { it.size })
+            out.addAll(learned)
+            for (bucket in baselineByFirstLetter.values) {
+                for (e in bucket) if (e.lowerWord !in learnedKeys) out.add(e)
+            }
+            out
+        }
+    }
 
     fun queryPrefix(
         prefix: String,
@@ -809,18 +852,20 @@ class UserDictionary(
     private fun scheduleBackgroundSave(scope: CoroutineScope?) {
         val store = persistence ?: return
         val targetScope = scope ?: return
-        saveJob?.cancel()
-        saveJob = targetScope.launch(ioDispatcher) {
-            delay(SAVE_DEBOUNCE_MS)
-            val snapshot = synchronized(lock) {
-                UserDictionarySnapshot(
-                    learnedWords = HashMap(learnedWords),
-                    bigrams = bigrams.mapValues { HashMap(it.value) },
-                    suppressedBaselineWords = HashSet(suppressedBaseline),
-                    coOccurrences = coOccurrences.mapValues { HashMap(it.value) }
-                )
+        synchronized(saveLock) {
+            saveJob?.cancel()
+            saveJob = targetScope.launch(ioDispatcher) {
+                delay(SAVE_DEBOUNCE_MS)
+                val snapshot = synchronized(lock) {
+                    UserDictionarySnapshot(
+                        learnedWords = HashMap(learnedWords),
+                        bigrams = bigrams.mapValues { HashMap(it.value) },
+                        suppressedBaselineWords = HashSet(suppressedBaseline),
+                        coOccurrences = coOccurrences.mapValues { HashMap(it.value) }
+                    )
+                }
+                runCatching { store.save(snapshot) }
             }
-            runCatching { store.save(snapshot) }
         }
     }
 

@@ -1,31 +1,29 @@
 package com.example.keyboard
 
-import androidx.compose.runtime.Immutable
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Corner identifier for floating keyboard resize handles.
  */
-enum class FloatingResizeCorner {
+internal enum class FloatingResizeCorner {
     TOP_LEFT,
     TOP_RIGHT,
     BOTTOM_LEFT,
     BOTTOM_RIGHT
 }
 
-@Immutable
-data class FloatingDimensionsDp(
+internal data class FloatingDimensions(
     val widthDp: Float,
     val heightDp: Float
 )
 
-@Immutable
-data class FloatingOffsetPx(
+internal data class FloatingOffset(
     val offsetX: Float,
     val offsetY: Float
 )
 
-@Immutable
-data class FloatingResizeResult(
+internal data class FloatingResizeResult(
     val widthDp: Float,
     val heightDp: Float,
     val offsetX: Float,
@@ -35,35 +33,31 @@ data class FloatingResizeResult(
 /**
  * Pure, deterministic geometry math for free-form floating keyboard positioning and
  * four-corner resizing across phone and tablet viewports.
+ *
+ * Coordinate convention (matches `.offset {}` inside a BottomCenter viewport):
+ * - Offsets are relative to the "home" position: wrapper centered horizontally, resting on the viewport bottom.
+ * - `offsetX > 0` moves right; `offsetY <= 0` moves UP (0 = resting on the bottom; positive is clamped to 0).
+ * - "wrapper" = card + corner gutter on every side (`extraChrome*Px = 2 * gutter`).
  */
-object FloatingKeyboardGeometry {
+internal object FloatingKeyboardGeometry {
     const val MIN_PHONE_WIDTH_DP = 280f
-    const val MIN_TABLET_WIDTH_DP = 360f
-    const val MAX_WIDTH_DP = 720f
+    const val MIN_PHONE_HEIGHT_DP = 260f
+    const val MIN_TABLET_WIDTH_DP = 420f
+    const val MIN_TABLET_HEIGHT_DP = 290f
 
-    const val MIN_PHONE_HEIGHT_DP = 210f
-    const val MIN_TABLET_HEIGHT_DP = 230f
-    const val MAX_HEIGHT_DP = 460f
+    /** Cap used when the viewport height is unbounded (never grow past a sane keyboard height). */
+    const val MAX_HEIGHT_DP = 640f
 
-    fun minWidthDp(isTabletScreenWidth: Boolean): Float =
-        if (isTabletScreenWidth) MIN_TABLET_WIDTH_DP else MIN_PHONE_WIDTH_DP
+    /** Key height floor. Minimum heights above are chosen so this floor is never hit (no size/height drift). */
+    const val MIN_KEY_HEIGHT_DP = 28f
 
-    fun maxWidthDp(availableWidthDp: Float, isTabletScreenWidth: Boolean): Float {
-        val minW = minWidthDp(isTabletScreenWidth)
-        return (availableWidthDp - 16f).coerceIn(minW, MAX_WIDTH_DP)
-    }
+    /** Column padding in KetomDeckSurface when floating: 6dp top + 4dp bottom. */
+    private const val DECK_VERTICAL_PADDING_DP = 10f
 
-    fun minHeightDp(isTabletScreenWidth: Boolean): Float =
-        if (isTabletScreenWidth) MIN_TABLET_HEIGHT_DP else MIN_PHONE_HEIGHT_DP
+    private fun minWidth(isTablet: Boolean) = if (isTablet) MIN_TABLET_WIDTH_DP else MIN_PHONE_WIDTH_DP
+    private fun minHeight(isTablet: Boolean) = if (isTablet) MIN_TABLET_HEIGHT_DP else MIN_PHONE_HEIGHT_DP
 
-    fun maxHeightDp(availableHeightDp: Float, isTabletScreenWidth: Boolean): Float {
-        val minH = minHeightDp(isTabletScreenWidth)
-        return if (availableHeightDp.isFinite() && availableHeightDp > 0f) {
-            (availableHeightDp - 12f).coerceIn(minH, MAX_HEIGHT_DP)
-        } else {
-            MAX_HEIGHT_DP
-        }
-    }
+    private fun Float.finiteOr(fallback: Float) = if (isNaN()) fallback else this
 
     fun clampDimensions(
         widthDp: Float,
@@ -71,47 +65,38 @@ object FloatingKeyboardGeometry {
         availableWidthDp: Float,
         availableHeightDp: Float,
         isTabletScreenWidth: Boolean
-    ): FloatingDimensionsDp {
-        val minW = minWidthDp(isTabletScreenWidth)
-        val maxW = maxWidthDp(availableWidthDp, isTabletScreenWidth)
-        val minH = minHeightDp(isTabletScreenWidth)
-        val maxH = maxHeightDp(availableHeightDp, isTabletScreenWidth)
-        return FloatingDimensionsDp(
-            widthDp = widthDp.coerceIn(minW, maxW),
-            heightDp = heightDp.coerceIn(minH, maxH)
+    ): FloatingDimensions {
+        val maxW = availableWidthDp.finiteOr(MIN_PHONE_WIDTH_DP)
+        val maxH = min(availableHeightDp.finiteOr(MAX_HEIGHT_DP), MAX_HEIGHT_DP)
+        val minW = min(minWidth(isTabletScreenWidth), maxW)
+        val minH = min(minHeight(isTabletScreenWidth), maxH)
+        return FloatingDimensions(
+            widthDp = widthDp.finiteOr(minW).coerceIn(minW, maxW),
+            heightDp = heightDp.finiteOr(minH).coerceIn(minH, maxH)
         )
     }
 
-    /**
-     * Clamps [offsetX] and [offsetY] (px relative to Alignment.BottomCenter inside the safe
-     * inset viewport) so the floating keyboard moves freely left/right and up/down without
-     * clipping off-screen or slipping under system bars.
-     */
     fun clampOffset(
         offsetX: Float,
         offsetY: Float,
         viewportWidthPx: Float,
         viewportHeightPx: Float,
         wrapperWidthPx: Float,
-        wrapperHeightPx: Float,
-        edgeMarginPx: Float = 0f
-    ): FloatingOffsetPx {
-        val halfSlackX = ((viewportWidthPx - wrapperWidthPx) * 0.5f - edgeMarginPx).coerceAtLeast(0f)
-        val clampedX = offsetX.coerceIn(-halfSlackX, halfSlackX)
-
-        val clampedY = if (viewportHeightPx.isFinite() && viewportHeightPx > 0f && wrapperHeightPx > 0f) {
-            val minY = -(viewportHeightPx - wrapperHeightPx - edgeMarginPx).coerceAtLeast(0f)
-            offsetY.coerceIn(minY, 0f)
+        wrapperHeightPx: Float
+    ): FloatingOffset {
+        val maxX = ((viewportWidthPx - wrapperWidthPx) / 2f).finiteOr(0f).coerceAtLeast(0f)
+        val minY = if (viewportHeightPx.isFinite()) {
+            -(viewportHeightPx - wrapperHeightPx).coerceAtLeast(0f)
         } else {
-            offsetY.coerceIn(-1600f, 0f)
+            0f
         }
-        return FloatingOffsetPx(offsetX = clampedX, offsetY = clampedY)
+        return FloatingOffset(
+            offsetX = offsetX.finiteOr(0f).coerceIn(-maxX, maxX),
+            offsetY = offsetY.finiteOr(0f).coerceIn(minY, 0f)
+        )
     }
 
-    /**
-     * Computes exact floating keyboard height overhead (px in dp) for [KetomDeckSurface]
-     * so 4 key rows + utility/prediction strips + bottom drag handle match [floatingHeightDp].
-     */
+    /** Exact inverse of the Deck's vertical layout, so card height == floatingHeightDp (no drift on resize). */
     fun computeFloatingKeyHeightDp(
         floatingHeightDp: Float,
         utilityStripHeightDp: Float,
@@ -120,19 +105,16 @@ object FloatingKeyboardGeometry {
         rowGapDp: Float,
         bottomDragHandleHeightDp: Float
     ): Float {
-        val fixedOverhead = 6f + // top surface padding
-            utilityStripHeightDp +
-            stripGapDp * 2f +
-            predictionStripHeightDp +
-            rowGapDp * 3f +
-            bottomDragHandleHeightDp +
-            4f // bottom surface padding
-        return ((floatingHeightDp - fixedOverhead) / 4f).coerceIn(34f, 76f)
+        val chrome = DECK_VERTICAL_PADDING_DP +
+            utilityStripHeightDp + predictionStripHeightDp +
+            stripGapDp * 2f + rowGapDp * 3f + bottomDragHandleHeightDp
+        return ((floatingHeightDp - chrome) / 4f).coerceAtLeast(MIN_KEY_HEIGHT_DP)
     }
 
     /**
-     * Resizes from any of the 4 outer corners while keeping the opposite corner visually anchored
-     * on screen, clamped safely within size and viewport bounds.
+     * Gboard-style resize: the corner opposite the dragged one stays fixed.
+     * Pass the gesture-START geometry plus the TOTAL finger delta since the gesture began (not per-frame
+     * deltas); the result is then drift-free: when the finger returns, the edge returns with it.
      */
     fun resizeFromCorner(
         corner: FloatingResizeCorner,
@@ -147,78 +129,46 @@ object FloatingKeyboardGeometry {
         extraChromeHeightPx: Float,
         viewportWidthPx: Float,
         viewportHeightPx: Float,
-        isTabletScreenWidth: Boolean,
-        edgeMarginPx: Float = 0f
+        isTabletScreenWidth: Boolean
     ): FloatingResizeResult {
-        val safeDensity = density.coerceAtLeast(0.5f)
-        val availWidthDp = ((viewportWidthPx - extraChromeWidthPx).coerceAtLeast(0f)) / safeDensity
-        val availHeightDp = if (viewportHeightPx.isFinite() && viewportHeightPx > 0f) {
-            ((viewportHeightPx - extraChromeHeightPx).coerceAtLeast(0f)) / safeDensity
+        val w0 = currentWidthDp * density + extraChromeWidthPx
+        val h0 = currentHeightDp * density + extraChromeHeightPx
+        val left0 = currentOffsetX - w0 / 2f
+        val right0 = currentOffsetX + w0 / 2f
+        val bottom0 = currentOffsetY
+        val top0 = bottom0 - h0
+
+        val movesLeft = corner == FloatingResizeCorner.TOP_LEFT || corner == FloatingResizeCorner.BOTTOM_LEFT
+        val movesTop = corner == FloatingResizeCorner.TOP_LEFT || corner == FloatingResizeCorner.TOP_RIGHT
+
+        val minWpx = minWidth(isTabletScreenWidth) * density + extraChromeWidthPx
+        val minHpx = minHeight(isTabletScreenWidth) * density + extraChromeHeightPx
+        val absMaxHpx = MAX_HEIGHT_DP * density + extraChromeHeightPx
+
+        val halfViewport = viewportWidthPx / 2f
+        val roomW = if (movesLeft) right0 + halfViewport else halfViewport - left0
+        val roomH = if (movesTop) {
+            if (viewportHeightPx.isFinite()) bottom0 + viewportHeightPx else absMaxHpx
         } else {
-            MAX_HEIGHT_DP + 16f
+            -top0 // bottom edge may not sink below the home line
         }
+        val maxWpx = max(minWpx, roomW)
+        val maxHpx = max(minHpx, min(roomH, absMaxHpx))
 
-        val dxDp = deltaXPx / safeDensity
-        val dyDp = deltaYPx / safeDensity
+        val reqW = if (movesLeft) w0 - deltaXPx else w0 + deltaXPx
+        val reqH = if (movesTop) h0 - deltaYPx else h0 + deltaYPx
+        val w = reqW.finiteOr(w0).coerceIn(minWpx, maxWpx)
+        val h = reqH.finiteOr(h0).coerceIn(minHpx, maxHpx)
 
-        val rawWidthDp = when (corner) {
-            FloatingResizeCorner.TOP_RIGHT,
-            FloatingResizeCorner.BOTTOM_RIGHT -> currentWidthDp + dxDp
-            FloatingResizeCorner.TOP_LEFT,
-            FloatingResizeCorner.BOTTOM_LEFT -> currentWidthDp - dxDp
-        }
-        val rawHeightDp = when (corner) {
-            FloatingResizeCorner.BOTTOM_LEFT,
-            FloatingResizeCorner.BOTTOM_RIGHT -> currentHeightDp + dyDp
-            FloatingResizeCorner.TOP_LEFT,
-            FloatingResizeCorner.TOP_RIGHT -> currentHeightDp - dyDp
-        }
-
-        val clampedDims = clampDimensions(
-            widthDp = rawWidthDp,
-            heightDp = rawHeightDp,
-            availableWidthDp = availWidthDp,
-            availableHeightDp = availHeightDp,
-            isTabletScreenWidth = isTabletScreenWidth
-        )
-
-        val actualDeltaWidthPx = (clampedDims.widthDp - currentWidthDp) * safeDensity
-        val actualDeltaHeightPx = (clampedDims.heightDp - currentHeightDp) * safeDensity
-
-        // Pin the opposite horizontal edge under Alignment.BottomCenter
-        val adjustedOffsetX = when (corner) {
-            FloatingResizeCorner.TOP_RIGHT,
-            FloatingResizeCorner.BOTTOM_RIGHT -> currentOffsetX + actualDeltaWidthPx * 0.5f
-            FloatingResizeCorner.TOP_LEFT,
-            FloatingResizeCorner.BOTTOM_LEFT -> currentOffsetX - actualDeltaWidthPx * 0.5f
-        }
-        // Pin the opposite vertical edge under Alignment.BottomCenter:
-        // Bottom corner resize moves bottom edge by +actualDeltaHeightPx to pin top edge;
-        // Top corner resize keeps bottom edge anchored so top edge grows upward.
-        val adjustedOffsetY = when (corner) {
-            FloatingResizeCorner.BOTTOM_LEFT,
-            FloatingResizeCorner.BOTTOM_RIGHT -> currentOffsetY + actualDeltaHeightPx
-            FloatingResizeCorner.TOP_LEFT,
-            FloatingResizeCorner.TOP_RIGHT -> currentOffsetY
-        }
-
-        val newWrapperWidthPx = clampedDims.widthDp * safeDensity + extraChromeWidthPx
-        val newWrapperHeightPx = clampedDims.heightDp * safeDensity + extraChromeHeightPx
-        val clampedPos = clampOffset(
-            offsetX = adjustedOffsetX,
-            offsetY = adjustedOffsetY,
-            viewportWidthPx = viewportWidthPx,
-            viewportHeightPx = viewportHeightPx,
-            wrapperWidthPx = newWrapperWidthPx,
-            wrapperHeightPx = newWrapperHeightPx,
-            edgeMarginPx = edgeMarginPx
-        )
+        val centerX = if (movesLeft) right0 - w / 2f else left0 + w / 2f
+        val bottom = if (movesTop) bottom0 else top0 + h
+        val safe = clampOffset(centerX, bottom, viewportWidthPx, viewportHeightPx, w, h)
 
         return FloatingResizeResult(
-            widthDp = clampedDims.widthDp,
-            heightDp = clampedDims.heightDp,
-            offsetX = clampedPos.offsetX,
-            offsetY = clampedPos.offsetY
+            widthDp = (w - extraChromeWidthPx) / density,
+            heightDp = (h - extraChromeHeightPx) / density,
+            offsetX = safe.offsetX,
+            offsetY = safe.offsetY
         )
     }
 }

@@ -12,8 +12,11 @@ import android.view.Window
 import android.view.inputmethod.EditorInfo
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -48,6 +51,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -76,11 +80,15 @@ class KetomSyncImeService :
     private lateinit var keyboardController: KetomKeyboardController
 
     private val currentSettings = MutableStateFlow(KetomSettings())
+    private val settingsLoaded = MutableStateFlow(false)   // first-frame gate: real settings have arrived
+    private val insetsSeen = MutableStateFlow(false)       // first-frame gate: real window insets have arrived
+    private val privateField = MutableStateFlow(false)     // focused field is password / no-personalized-learning
     private val decorTopInsetPx = MutableStateFlow(0)
     private val decorBottomInsetPx = MutableStateFlow(0)
     private val decorLeftInsetPx = MutableStateFlow(0)
     private val decorRightInsetPx = MutableStateFlow(0)
     private val floatingTouchableBoundsPx = Rect()
+    @Volatile private var floatingGestureActive = false  // true while the user drags/resizes the floating card
     private var rootComposeView: ComposeView? = null
     private var lastConfiguredFloatingMode: Boolean? = null
     private var cloudSyncJob: Job? = null
@@ -222,6 +230,7 @@ class KetomSyncImeService :
                         win.decorView.requestLayout()
                     }
                 }
+                settingsLoaded.value = true
             }
         }
 
@@ -285,6 +294,7 @@ class KetomSyncImeService :
                 decorBottomInsetPx.value = maxOf(insets.bottom, visibleInsets.bottom)
                 decorLeftInsetPx.value = maxOf(insets.left, visibleInsets.left)
                 decorRightInsetPx.value = maxOf(insets.right, visibleInsets.right)
+                insetsSeen.value = true
                 ViewCompat.onApplyWindowInsets(view, windowInsets)
             }
             ViewCompat.requestApplyInsets(decor)
@@ -299,6 +309,18 @@ class KetomSyncImeService :
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 val settings by currentSettings.collectAsStateWithLifecycle()
+                val loaded by settingsLoaded.collectAsStateWithLifecycle()
+                val sawInsets by insetsSeen.collectAsStateWithLifecycle()
+                val isPrivateField by privateField.collectAsStateWithLifecycle()
+                var gateTimedOut by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    delay(250L)
+                    gateTimedOut = true
+                }
+                val firstFrameReady = loaded && (sawInsets || gateTimedOut)
+                val deckSettings = remember(settings, isPrivateField) {
+                    if (isPrivateField && !settings.incognitoMode) settings.copy(incognitoMode = true) else settings
+                }
                 val incognitoFlow = remember(currentSettings) {
                     currentSettings.map { it.incognitoMode }.distinctUntilChanged()
                 }
@@ -394,7 +416,9 @@ class KetomSyncImeService :
                     { bounds: Rect ->
                         if (floatingTouchableBoundsPx != bounds) {
                             floatingTouchableBoundsPx.set(bounds)
-                            if (currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.FLOATING &&
+                            // During a gesture only store the bounds; one layout pass happens on release.
+                            if (!floatingGestureActive &&
+                                currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.FLOATING &&
                                 isInputViewShown
                             ) {
                                 window?.window?.decorView?.requestLayout()
@@ -402,34 +426,48 @@ class KetomSyncImeService :
                         }
                     }
                 }
+                val onFloatingGestureActiveChangedStable = remember {
+                    { active: Boolean ->
+                        floatingGestureActive = active
+                        if (!active &&
+                            currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.FLOATING &&
+                            isInputViewShown
+                        ) {
+                            window?.window?.decorView?.requestLayout()
+                        }
+                    }
+                }
 
-                KetomSyncTheme(
-                    themeMode = settings.themeMode,
-                    dynamicColor = settings.dynamicColorEnabled,
-                    customTheme = settings.keyboardTheme,
-                    keyTouchAnimationsEnabled = settings.keyTouchAnimationsEnabled
-                ) {
-                    KetomKeyboardDeck(
-                        controller = keyboardController,
-                        settings = settings,
-                        recentClips = clips,
-                        snippets = snippets,
-                        onToggleIncognito = onToggleIncognitoStable,
-                        onCycleLayoutMode = onCycleLayoutModeStable,
-                        onFlipOneHandedSide = onFlipOneHandedSideStable,
-                        onUpdateFloatingSize = onUpdateFloatingSizeStable,
-                        onUpdateFloatingOffset = onUpdateFloatingOffsetStable,
-                        modifier = if (isFloatingMode) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
-                        onSelectUndoAutoClearPolicy = onSelectUndoPolicyStable,
-                        onToggleUndoEnabled = onToggleUndoEnabledStable,
-                        onUpdateKeyboardHeightScale = onUpdateHeightScaleStable,
-                        applyNavigationInsets = true,
-                        decorBottomInsetPx = bottomInsetPx,
-                        decorLeftInsetPx = leftInsetPx,
-                        decorRightInsetPx = rightInsetPx,
-                        decorTopInsetPx = topInsetPx,
-                        onFloatingTouchableBoundsChanged = onFloatingBoundsChangedStable
-                    )
+                if (firstFrameReady) {
+                    KetomSyncTheme(
+                        themeMode = settings.themeMode,
+                        dynamicColor = settings.dynamicColorEnabled,
+                        customTheme = settings.keyboardTheme,
+                        keyTouchAnimationsEnabled = settings.keyTouchAnimationsEnabled
+                    ) {
+                        KetomKeyboardDeck(
+                            controller = keyboardController,
+                            settings = deckSettings,
+                            recentClips = clips,
+                            snippets = snippets,
+                            onToggleIncognito = onToggleIncognitoStable,
+                            onCycleLayoutMode = onCycleLayoutModeStable,
+                            onFlipOneHandedSide = onFlipOneHandedSideStable,
+                            onUpdateFloatingSize = onUpdateFloatingSizeStable,
+                            onUpdateFloatingOffset = onUpdateFloatingOffsetStable,
+                            modifier = if (isFloatingMode) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                            onSelectUndoAutoClearPolicy = onSelectUndoPolicyStable,
+                            onToggleUndoEnabled = onToggleUndoEnabledStable,
+                            onUpdateKeyboardHeightScale = onUpdateHeightScaleStable,
+                            applyNavigationInsets = true,
+                            decorBottomInsetPx = bottomInsetPx,
+                            decorLeftInsetPx = leftInsetPx,
+                            decorRightInsetPx = rightInsetPx,
+                            decorTopInsetPx = topInsetPx,
+                            onFloatingTouchableBoundsChanged = onFloatingBoundsChangedStable,
+                            onFloatingGestureActiveChanged = onFloatingGestureActiveChangedStable
+                        )
+                    }
                 }
             }
         }
@@ -493,6 +531,37 @@ class KetomSyncImeService :
         }
     }
 
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        val isPrivate = PrivateFieldDetector.isPrivate(attribute)
+        privateField.value = isPrivate
+        if (::keyboardController.isInitialized) {
+            keyboardController.setForcedIncognito(isPrivate)
+        }
+    }
+
+    override fun onFinishInput() {
+        super.onFinishInput()
+        privateField.value = false
+        if (::keyboardController.isInitialized) {
+            keyboardController.setForcedIncognito(false)
+        }
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (::keyboardController.isInitialized) {
+            keyboardController.onSystemSelectionUpdate(newSelStart, newSelEnd, currentSettings.value.autoCapitalize)
+        }
+    }
+
     override fun onStartInputView(editorInfo: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(editorInfo, restarting)
         window?.window?.let { win ->
@@ -502,11 +571,15 @@ class KetomSyncImeService :
         }
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
-        keyboardController.onImeShown(currentSettings.value.autoCapitalize)
+        keyboardController.onImeShown(
+            autoCapEnabled = currentSettings.value.autoCapitalize,
+            initialSelEnd = editorInfo?.initialSelEnd ?: -1
+        )
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        floatingGestureActive = false
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
         val isIncognito = currentSettings.value.incognitoMode
@@ -527,6 +600,7 @@ class KetomSyncImeService :
         cachedClipboardManager?.removePrimaryClipChangedListener(clipboardListener)
         cachedClipboardManager = null
         rootComposeView = null
+        floatingGestureActive = false
         floatingTouchableBoundsPx.setEmpty()
         Firebase.auth.removeAuthStateListener(authListener)
         cloudSyncJob?.cancel()

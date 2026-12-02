@@ -132,12 +132,13 @@ class GlideTypingEngine(
         normalizeShape(resampledX, resampledY, geometry.avgKeySpan, normFingerX, normFingerY)
 
         val vocabSnapshot = dictionary.getGlideVocabulary(previousWord)
-        if (vocabSnapshot.entries.isEmpty()) return emptyList()
+        if (vocabSnapshot.learned.isEmpty() && vocabSnapshot.baselineByFirstLetter.isEmpty()) return emptyList()
 
         val nowMillis = System.currentTimeMillis()
         val avgSpan = geometry.avgKeySpan
         val maxEndpointDist = avgSpan * MAX_ENDPOINT_KEYS
-        val candidates = ArrayList<ScoredGlideCandidate>(16)
+        val keep = limit + TOP_K_SLACK
+        val top = ArrayList<ScoredGlideCandidate>(keep + 1)
 
         val idealRawX = scratch.idealRawX
         val idealRawY = scratch.idealRawY
@@ -149,118 +150,129 @@ class GlideTypingEngine(
         val dtwCurrRow = scratch.dtwCurrRow
         val invArcDenom = 1f / (avgSpan * 3.5f).coerceAtLeast(1f)
 
-        val entries = vocabSnapshot.entries
-        for (eIdx in entries.indices) {
-            val entry = entries[eIdx]
-            val lower = entry.lowerWord
-            val dedup = entry.dedupLetters
-            if (lower.length < 2 || lower.length > MAX_WORD_LETTERS || dedup.length < 2) continue
+        // Sources: learned list (index 0) + only the baseline buckets whose first key is within endpoint tolerance
+        // of the finger start (same test the per-entry loop applies, hoisted to once per letter).
+        val sources = ArrayList<List<UserDictionary.GlideVocabEntry>>(8)
+        sources.add(vocabSnapshot.learned)
+        for ((letter, bucket) in vocabSnapshot.baselineByFirstLetter) {
+            val key = geometry.keys[letter] ?: continue
+            val dx = firstRaw.x - key.centerX
+            val dy = firstRaw.y - key.centerY
+            if (abs(dx) > maxEndpointDist || abs(dy) > maxEndpointDist) continue
+            if (fastDist(dx, dy) / avgSpan > MAX_ENDPOINT_KEYS) continue
+            sources.add(bucket)
+        }
+        val learnedKeys = vocabSnapshot.learnedKeys
+        val bigramMap = vocabSnapshot.previousWordBigrams
 
-            val firstCoord = geometry.keys[dedup[0]] ?: continue
-            val lastCoord = geometry.keys[dedup[dedup.length - 1]] ?: continue
+        for (sIdx in sources.indices) {
+            val entries = sources[sIdx]
+            val isBaselineBucket = sIdx > 0
+            for (eIdx in entries.indices) {
+                val entry = entries[eIdx]
+                val lower = entry.lowerWord
+                val dedup = entry.dedupLetters
+                if (lower.length < 2 || lower.length > MAX_WORD_LETTERS || dedup.length < 2) continue
 
-            val startDx = firstRaw.x - firstCoord.centerX
-            val startDy = firstRaw.y - firstCoord.centerY
-            if (abs(startDx) > maxEndpointDist || abs(startDy) > maxEndpointDist) continue
-            val startDistNorm = fastDist(startDx, startDy) / avgSpan
-            if (startDistNorm > MAX_ENDPOINT_KEYS) continue
+                val firstCoord = geometry.keys[dedup[0]] ?: continue
+                val lastCoord = geometry.keys[dedup[dedup.length - 1]] ?: continue
 
-            val endDx = lastRaw.x - lastCoord.centerX
-            val endDy = lastRaw.y - lastCoord.centerY
-            if (abs(endDx) > maxEndpointDist || abs(endDy) > maxEndpointDist) continue
-            val endDistNorm = fastDist(endDx, endDy) / avgSpan
-            if (endDistNorm > MAX_ENDPOINT_KEYS) continue
+                val startDx = firstRaw.x - firstCoord.centerX
+                val startDy = firstRaw.y - firstCoord.centerY
+                if (abs(startDx) > maxEndpointDist || abs(startDy) > maxEndpointDist) continue
+                val startDistNorm = fastDist(startDx, startDy) / avgSpan
+                if (startDistNorm > MAX_ENDPOINT_KEYS) continue
 
-            // Populate deduplicated key-center polyline directly into pre-allocated scratch buffers
-            val keySeqLen = dedup.length
-            var missingKey = false
-            for (idx in 0 until keySeqLen) {
-                val coord = geometry.keys[dedup[idx]]
-                if (coord == null) {
-                    missingKey = true
-                    break
+                val endDx = lastRaw.x - lastCoord.centerX
+                val endDy = lastRaw.y - lastCoord.centerY
+                if (abs(endDx) > maxEndpointDist || abs(endDy) > maxEndpointDist) continue
+                val endDistNorm = fastDist(endDx, endDy) / avgSpan
+                if (endDistNorm > MAX_ENDPOINT_KEYS) continue
+
+                // A baseline word that is also learned is scored once, via its learned entry.
+                if (isBaselineBucket && learnedKeys.contains(lower)) continue
+
+                val keySeqLen = dedup.length
+                var missingKey = false
+                for (idx in 0 until keySeqLen) {
+                    val coord = geometry.keys[dedup[idx]]
+                    if (coord == null) {
+                        missingKey = true
+                        break
+                    }
+                    idealRawX[idx] = coord.centerX
+                    idealRawY[idx] = coord.centerY
                 }
-                idealRawX[idx] = coord.centerX
-                idealRawY[idx] = coord.centerY
-            }
-            if (missingKey) continue
+                if (missingKey) continue
 
-            // 1. Elastic monotonic DTW between 20 finger samples and word's key-center sequence
-            val dtwAvgNorm = computeMonotonicDtw(
-                sampleX = resampledX,
-                sampleY = resampledY,
-                sampleCount = RESAMPLE_POINTS,
-                targetX = idealRawX,
-                targetY = idealRawY,
-                targetCount = keySeqLen,
-                prevRowBuf = dtwPrevRow,
-                currRowBuf = dtwCurrRow
-            ) / avgSpan
-            if (dtwAvgNorm > MAX_DTW_ERROR_KEYS) continue
+                val dtwAvgNorm = computeMonotonicDtw(
+                    sampleX = resampledX,
+                    sampleY = resampledY,
+                    sampleCount = RESAMPLE_POINTS,
+                    targetX = idealRawX,
+                    targetY = idealRawY,
+                    targetCount = keySeqLen,
+                    prevRowBuf = dtwPrevRow,
+                    currRowBuf = dtwCurrRow
+                ) / avgSpan
+                if (dtwAvgNorm > MAX_DTW_ERROR_KEYS) continue
 
-            // 2. Normalized shape similarity channel
-            resampleFloatArrays(
-                srcX = idealRawX,
-                srcY = idealRawY,
-                srcCount = keySeqLen,
-                targetCount = RESAMPLE_POINTS,
-                cumDistBuf = scratch.cumDist,
-                outX = idealResX,
-                outY = idealResY
-            )
-            normalizeShape(idealResX, idealResY, avgSpan, normIdealX, normIdealY)
-            var shapeSum = 0f
-            for (k in 0 until RESAMPLE_POINTS) {
-                shapeSum += fastDist(normFingerX[k] - normIdealX[k], normFingerY[k] - normIdealY[k])
-            }
-            val shapeDistNorm = shapeSum / RESAMPLE_POINTS
-
-            // 3. Expected arc length sanity check (prevents long unrelated words wrapping over short loops)
-            val idealArcPx = computeArrayLength(idealRawX, idealRawY, keySeqLen)
-            val arcDiffNorm = abs(totalArcPx - idealArcPx) * invArcDenom
-
-            val combinedError = (0.48f * dtwAvgNorm) +
-                (0.24f * shapeDistNorm) +
-                (0.16f * startDistNorm) +
-                (0.20f * endDistNorm) +
-                (0.08f * arcDiffNorm)
-            if (combinedError > MAX_COMBINED_ERROR) continue
-
-            val spatialScore = ((2.25f - combinedError) * 560f).roundToInt()
-
-            // 4. Adaptive user dictionary + bigram + baseline prior boost
-            val learnedBoost = if (entry.isLearned) {
-                val ageHours = ((nowMillis - entry.lastUsedMillis).coerceAtLeast(0L)) / 3_600_000L
-                val recencyBonus = (75 - ageHours.toInt()).coerceIn(0, 75)
-                260 + entry.learnedFrequency * 48 + recencyBonus
-            } else {
-                0
-            }
-            val bigramBoost = if (vocabSnapshot.previousWordBigrams.isNotEmpty()) {
-                (vocabSnapshot.previousWordBigrams[lower] ?: 0) * 95
-            } else {
-                0
-            }
-            val baselinePrior = (entry.baseRank / 3).coerceAtLeast(0)
-            val doubleLetterBonus = if (lower.length > keySeqLen && entry.isLearned) 15 else 0
-
-            val finalScore = spatialScore + learnedBoost + bigramBoost + baselinePrior + doubleLetterBonus
-            candidates.add(
-                ScoredGlideCandidate(
-                    canonicalWord = entry.canonicalWord,
-                    isLearned = entry.isLearned,
-                    score = finalScore
+                resampleFloatArrays(
+                    srcX = idealRawX,
+                    srcY = idealRawY,
+                    srcCount = keySeqLen,
+                    targetCount = RESAMPLE_POINTS,
+                    cumDistBuf = scratch.cumDist,
+                    outX = idealResX,
+                    outY = idealResY
                 )
-            )
+                normalizeShape(idealResX, idealResY, avgSpan, normIdealX, normIdealY)
+                var shapeSum = 0f
+                for (k in 0 until RESAMPLE_POINTS) {
+                    shapeSum += fastDist(normFingerX[k] - normIdealX[k], normFingerY[k] - normIdealY[k])
+                }
+                val shapeDistNorm = shapeSum / RESAMPLE_POINTS
+
+                val idealArcPx = computeArrayLength(idealRawX, idealRawY, keySeqLen)
+                val arcDiffNorm = abs(totalArcPx - idealArcPx) * invArcDenom
+
+                val combinedError = (0.48f * dtwAvgNorm) +
+                    (0.24f * shapeDistNorm) +
+                    (0.16f * startDistNorm) +
+                    (0.20f * endDistNorm) +
+                    (0.08f * arcDiffNorm)
+                if (combinedError > MAX_COMBINED_ERROR) continue
+
+                val spatialScore = ((2.25f - combinedError) * 560f).roundToInt()
+
+                val learnedBoost = if (entry.isLearned) {
+                    val ageHours = ((nowMillis - entry.lastUsedMillis).coerceAtLeast(0L)) / 3_600_000L
+                    val recencyBonus = (75 - ageHours.toInt()).coerceIn(0, 75)
+                    260 + entry.learnedFrequency * 48 + recencyBonus
+                } else {
+                    0
+                }
+                val bigramBoost = if (bigramMap.isNotEmpty()) (bigramMap[lower] ?: 0) * 95 else 0
+                val baselinePrior = (entry.baseRank / 3).coerceAtLeast(0)
+                val doubleLetterBonus = if (lower.length > keySeqLen && entry.isLearned) 15 else 0
+
+                val finalScore = spatialScore + learnedBoost + bigramBoost + baselinePrior + doubleLetterBonus
+
+                // Bounded top-K: skip allocation when it cannot make the cut (ties keep the earlier entry).
+                if (top.size >= keep && finalScore <= top[top.size - 1].score) continue
+                var at = top.size
+                while (at > 0 && finalScore > top[at - 1].score) at--
+                top.add(at, ScoredGlideCandidate(entry.canonicalWord, entry.isLearned, finalScore))
+                if (top.size > keep) top.removeAt(top.size - 1)
+            }
         }
 
-        if (candidates.isEmpty()) return emptyList()
-        candidates.sortByDescending { it.score }
+        if (top.isEmpty()) return emptyList()
 
-        val topResults = ArrayList<WordPrediction>(min(limit, candidates.size))
+        val topResults = ArrayList<WordPrediction>(min(limit, top.size))
         val seenLower = HashSet<String>(limit * 2)
-        for (i in candidates.indices) {
-            val candidate = candidates[i]
+        for (i in top.indices) {
+            val candidate = top[i]
             val lowerKey = candidate.canonicalWord.lowercase()
             if (!seenLower.add(lowerKey)) continue
             val display = when {
@@ -293,6 +305,7 @@ class GlideTypingEngine(
         private const val MAX_ENDPOINT_KEYS = 2.05f
         private const val MAX_DTW_ERROR_KEYS = 1.95f
         private const val MAX_COMBINED_ERROR = 1.95f
+        private const val TOP_K_SLACK = 4
         private const val DTW_INF = Float.MAX_VALUE * 0.25f
 
         private inline fun fastDist(dx: Float, dy: Float): Float = sqrt(dx * dx + dy * dy)

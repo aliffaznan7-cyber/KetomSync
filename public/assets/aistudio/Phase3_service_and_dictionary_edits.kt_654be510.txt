@@ -1,0 +1,194 @@
+// =====================================================================================
+// PHASE 3 — anchored edits for KetomSyncImeService.kt and PredictionEngine.kt (NOT standalone files)
+// Why anchored edits: both files live in the Project store, not on disk here; every `FIND` block below is
+// copied verbatim from the Project copy, so each edit is an exact find/replace.
+//
+// INTEGRATION MANIFEST
+//   New files (create)    : SelectionTracker.kt, PrivateFieldDetector.kt, SelectionTrackerTest.kt
+//   Replace whole file    : KetomKeyboardController.kt  (Phase 3 build of the Phase 1 file)
+//   Edit in place         : KetomSyncImeService.kt (edits S1–S8), PredictionEngine.kt (edits P1–P3)
+//   Untouched             : KetomKeyboardDeck.kt (Phase 2), KetomPressFeedback.kt, GlideTypingEngine.kt,
+//                           InputConnectionBridge.kt, Theme.kt, Color.kt
+//
+// CONTRACTS BETWEEN FILES
+//   Service.onStartInput        -> PrivateFieldDetector.isPrivate(info) -> controller.setForcedIncognito(Boolean)
+//   Service.onStartInputView    -> controller.onImeShown(autoCap, info.initialSelEnd)   (default -1 keeps old calls valid)
+//   Service.onUpdateSelection   -> controller.onSystemSelectionUpdate(newSelStart, newSelEnd, autoCap)   [Main thread]
+//   Deck receives `settings` with incognitoMode = real || privateField, so every explicit `incognitoMode`
+//   the Deck passes to the controller (onKeyTap, emoji, predictions...) is already correct. The real user
+//   setting, clipboard capture and the incognito toggle still use currentSettings (unchanged).
+//
+// VERIFY BEFORE BUILD (assumptions I could not see)
+//   1. KetomSettings is a `data class` (S5 uses .copy(incognitoMode = ...)).
+//   2. onStartInput / onUpdateSelection are not already overridden elsewhere in the service (none in the Project copy).
+//   3. No other code path in the service calls keyboardController.onImeShown(...) positionally with 2+ args.
+//   4. SettingsDataStore.settingsFlow emits promptly (S4 gates the first frame on its first emission and has a
+//      250 ms safety so the keyboard can never stay blank).
+//   5. UserDictionary callers still reach scheduleBackgroundSave only through the existing public methods.
+// =====================================================================================
+
+
+// ───────────────────────── KetomSyncImeService.kt ─────────────────────────
+
+// S1. FIND (fields) —
+//     private val currentSettings = MutableStateFlow(KetomSettings())
+// REPLACE WITH (adds three lines below it):
+    private val currentSettings = MutableStateFlow(KetomSettings())
+    private val settingsLoaded = MutableStateFlow(false)   // first-frame gate: real settings have arrived
+    private val insetsSeen = MutableStateFlow(false)       // first-frame gate: real window insets have arrived
+    private val privateField = MutableStateFlow(false)     // focused field is password / no-personalized-learning
+
+// S2. FIND (service onCreate, settings collector) — the last statement of the collectLatest lambda:
+//                 if (lastConfiguredFloatingMode != isFloating) {
+//                     if (!isFloating) {
+//                         floatingTouchableBoundsPx.setEmpty()
+//                     }
+//                     window?.window?.let { win ->
+//                         applyFloatingWindowLayout(win, isFloating)
+//                         win.decorView.requestLayout()
+//                     }
+//                 }
+// REPLACE WITH (same block + one line after it, still inside the lambda):
+                if (lastConfiguredFloatingMode != isFloating) {
+                    if (!isFloating) {
+                        floatingTouchableBoundsPx.setEmpty()
+                    }
+                    window?.window?.let { win ->
+                        applyFloatingWindowLayout(win, isFloating)
+                        win.decorView.requestLayout()
+                    }
+                }
+                settingsLoaded.value = true
+
+// S3. FIND (onCreateInputView, inside setOnApplyWindowInsetsListener) —
+//                 decorRightInsetPx.value = maxOf(insets.right, visibleInsets.right)
+// REPLACE WITH:
+                decorRightInsetPx.value = maxOf(insets.right, visibleInsets.right)
+                insetsSeen.value = true
+
+// S4. FIND (top of setContent) —
+//                 val settings by currentSettings.collectAsStateWithLifecycle()
+// REPLACE WITH:
+                val settings by currentSettings.collectAsStateWithLifecycle()
+                val loaded by settingsLoaded.collectAsStateWithLifecycle()
+                val sawInsets by insetsSeen.collectAsStateWithLifecycle()
+                val isPrivateField by privateField.collectAsStateWithLifecycle()
+                var gateTimedOut by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    delay(250L)
+                    gateTimedOut = true
+                }
+                val firstFrameReady = loaded && (sawInsets || gateTimedOut)
+                val deckSettings = remember(settings, isPrivateField) {
+                    if (isPrivateField && !settings.incognitoMode) settings.copy(incognitoMode = true) else settings
+                }
+
+// S5. FIND (setContent, the theme + deck call). Wrap the existing `KetomSyncTheme(...) { ... }` in
+//     `if (firstFrameReady) { ... }` and pass `settings = deckSettings`:
+//                 KetomSyncTheme(
+//                     themeMode = settings.themeMode,
+//                     ...
+//                 ) {
+//                     KetomKeyboardDeck(
+//                         controller = keyboardController,
+//                         settings = settings,
+// BECOMES:
+                if (firstFrameReady) {
+                    KetomSyncTheme(
+                        themeMode = settings.themeMode,
+                        dynamicColor = settings.dynamicColorEnabled,
+                        customTheme = settings.keyboardTheme,
+                        keyTouchAnimationsEnabled = settings.keyTouchAnimationsEnabled
+                    ) {
+                        KetomKeyboardDeck(
+                            controller = keyboardController,
+                            settings = deckSettings,   // <- only change inside the Deck call
+                            // ... all remaining arguments exactly as they are today ...
+                        )
+                    }
+                }
+
+// S6. New imports (add to the import block):
+//     import androidx.compose.runtime.LaunchedEffect
+//     import androidx.compose.runtime.mutableStateOf
+//     import androidx.compose.runtime.setValue
+//     import kotlinx.coroutines.delay
+
+// S7. ADD new overrides (place right before `override fun onStartInputView`):
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        val isPrivate = PrivateFieldDetector.isPrivate(attribute)
+        privateField.value = isPrivate
+        if (::keyboardController.isInitialized) {
+            keyboardController.setForcedIncognito(isPrivate)
+        }
+    }
+
+    override fun onFinishInput() {
+        super.onFinishInput()
+        privateField.value = false
+        if (::keyboardController.isInitialized) {
+            keyboardController.setForcedIncognito(false)
+        }
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (::keyboardController.isInitialized) {
+            keyboardController.onSystemSelectionUpdate(newSelStart, newSelEnd, currentSettings.value.autoCapitalize)
+        }
+    }
+
+// S8. FIND (in onStartInputView) —
+//         keyboardController.onImeShown(currentSettings.value.autoCapitalize)
+// REPLACE WITH:
+        keyboardController.onImeShown(
+            autoCapEnabled = currentSettings.value.autoCapitalize,
+            initialSelEnd = editorInfo?.initialSelEnd ?: -1
+        )
+
+
+// ───────────────────────── PredictionEngine.kt (class UserDictionary) ─────────────────────────
+
+// P1. FIND —
+//     private var saveJob: Job? = null
+// REPLACE WITH:
+    private var saveJob: Job? = null
+    // Guards saveJob only. Lock order is saveLock -> lock (never the reverse), so no deadlock with `lock`.
+    private val saveLock = Any()
+
+// P2. REPLACE the whole function scheduleBackgroundSave:
+    private fun scheduleBackgroundSave(scope: CoroutineScope?) {
+        val store = persistence ?: return
+        val targetScope = scope ?: return
+        synchronized(saveLock) {
+            saveJob?.cancel()
+            saveJob = targetScope.launch(ioDispatcher) {
+                delay(SAVE_DEBOUNCE_MS)
+                val snapshot = synchronized(lock) {
+                    UserDictionarySnapshot(
+                        learnedWords = HashMap(learnedWords),
+                        bigrams = bigrams.mapValues { HashMap(it.value) },
+                        suppressedBaselineWords = HashSet(suppressedBaseline),
+                        coOccurrences = coOccurrences.mapValues { HashMap(it.value) }
+                    )
+                }
+                runCatching { store.save(snapshot) }
+            }
+        }
+    }
+
+// P3. REPLACE the whole function cancelPendingTasks:
+    fun cancelPendingTasks() {
+        synchronized(saveLock) {
+            saveJob?.cancel()
+            saveJob = null
+        }
+    }

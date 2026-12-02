@@ -1,0 +1,265 @@
+// =====================================================================================
+// PHASE 4 — anchored edits for KetomKeyboardDeck.kt and KetomSyncImeService.kt (NOT standalone files)
+// Why anchored edits: both files live in the Project store (the Deck is ~2,500 lines). Every FIND block is
+// copied verbatim from the Project copy, so each edit is an exact find/replace. Apply the Phase 2 Deck
+// replacements first; none of the Phase 4 anchors overlap them.
+//
+// INTEGRATION MANIFEST
+//   New files (create)    : FloatingKeyboardGeometry.kt, FloatingKeyboardGeometryTest.kt
+//   Replace whole file    : KetomKeyboardController.kt   (adds predictionRequests.close() in destroy())
+//   Edit in place         : KetomKeyboardDeck.kt (D1–D7), KetomSyncImeService.kt (S1–S5)
+//   Untouched             : KetomPressFeedback.kt, SelectionTracker.kt, PrivateFieldDetector.kt,
+//                           PredictionEngine.kt, GlideTypingEngine.kt, InputConnectionBridge.kt, Theme.kt, Color.kt
+//
+// WHAT PHASE 4 FIXES
+//   1. Snap-back after a drag/resize: the live-state LaunchedEffect was re-keyed on isFloatingGestureActive, so on
+//      release it overwrote the new position with the OLD DataStore values until the save landed (D1).
+//   2. Per-frame window re-layout: every drag frame called decorView.requestLayout() through the bounds callback.
+//      Now suppressed during a gesture and issued ONCE on release (D3, D4, S1–S3).
+//   3. Drift/dead zones at limits: drag/resize now computes from gesture-START geometry + TOTAL finger delta,
+//      so the card tracks the finger exactly and recovers instantly after hitting a limit (D5, D6).
+//   4. Hard-to-grab corners: the resize zones sit behind the card, so only the gutter ring was grabbable;
+//      the gutter grows 12dp -> 18dp (phone) / 22dp (tablet) (D2).
+//   5. Geometry is now an explicit, tested contract (FloatingKeyboardGeometry.kt), incl. exact key-height math so
+//      card height == stored height.
+//
+// CONTRACTS BETWEEN FILES
+//   Deck  -> Service : new optional param onFloatingGestureActiveChanged: ((Boolean) -> Unit)? = null
+//                      (true on first touch of a drag/resize, false on release; also false if the Deck leaves composition).
+//   Deck  -> Geometry: same call signatures as before; resizeFromCorner now receives gesture-START values + TOTAL delta.
+//   Deck  -> Service : onFloatingTouchableBoundsChanged still fires per frame; Service only requests layout when idle.
+//   Service persists via existing settingsDataStore.setFloatingDimensions / setFloatingOffset (unchanged).
+//
+// VERIFY BEFORE BUILD (assumptions I could not see)
+//   1. No other file declares FloatingKeyboardGeometry / FloatingResizeCorner (duplicate-class error otherwise).
+//   2. Offset convention above (x from centre, y <= 0 upward). If your old build stored positive-Y-up offsets,
+//      the first launch clamps them to the bottom; drag once to re-save.
+//   3. KetomSettings still exposes floatingWidthDp / floatingHeightDp / floatingOffsetX / floatingOffsetY as Float.
+//   4. DisposableEffect and rememberUpdatedState are already imported in the Deck (they are in the Project copy).
+// =====================================================================================
+
+
+// ───────────────────────── KetomKeyboardDeck.kt ─────────────────────────
+
+// D1. FIND (function KetomKeyboardDeck, the live-state sync effect) —
+//     LaunchedEffect(
+//         settings.floatingWidthDp,
+//         settings.floatingHeightDp,
+//         settings.floatingOffsetX,
+//         settings.floatingOffsetY,
+//         isFloatingGestureActive
+//     ) {
+// REPLACE the key list with (drop `isFloatingGestureActive` as a key; the body stays identical):
+    LaunchedEffect(
+        settings.floatingWidthDp,
+        settings.floatingHeightDp,
+        settings.floatingOffsetX,
+        settings.floatingOffsetY
+    ) {
+
+// D2. FIND —
+//         val floatingCornerGutterDp = 12.dp
+// REPLACE WITH:
+        val floatingCornerGutterDp = if (isTabletScreenWidth) 22.dp else 18.dp
+
+// D3. FIND (end of the parameter list of KetomKeyboardDeck) —
+//     onFloatingTouchableBoundsChanged: ((android.graphics.Rect) -> Unit)? = null
+// ) {
+// REPLACE WITH:
+    onFloatingTouchableBoundsChanged: ((android.graphics.Rect) -> Unit)? = null,
+    onFloatingGestureActiveChanged: ((Boolean) -> Unit)? = null
+) {
+
+// D4. FIND (floating branch) —
+//                 val currentOnUpdateSize by rememberUpdatedState(onUpdateFloatingSize)
+// REPLACE WITH (adds the gesture hook, the START snapshot holder and the leave-composition safety):
+                val currentOnUpdateSize by rememberUpdatedState(onUpdateFloatingSize)
+                val currentOnGestureActive by rememberUpdatedState(onFloatingGestureActiveChanged)
+                // [0]=startWidthDp [1]=startHeightDp [2]=startOffsetX [3]=startOffsetY [4]=totalDx [5]=totalDy
+                val gestureBase = remember { FloatArray(6) }
+                DisposableEffect(Unit) {
+                    onDispose { if (isFloatingGestureActive) currentOnGestureActive?.invoke(false) }
+                }
+
+// D5. FIND the whole block that defines syncStartFloatingState .. onBottomDragFinish:
+//                 val syncStartFloatingState = remember(density, extraChromeWidthPx) { ... }
+//                 val onBottomDragStart = remember(syncStartFloatingState) { ... }
+//                 val onBottomDragDelta = remember(density, extraChromeWidthPx) { ... }
+//                 val onBottomDragFinish = remember { ... }
+// REPLACE the four definitions with (syncStartFloatingState body is unchanged; shown for completeness):
+                val syncStartFloatingState = remember(density, extraChromeWidthPx) {
+                    {
+                        val wrapperW = latestEffectiveWidthDp * density.density + extraChromeWidthPx
+                        val clamped = FloatingKeyboardGeometry.clampOffset(
+                            offsetX = liveFloatingOffsetX.floatValue,
+                            offsetY = liveFloatingOffsetY.floatValue,
+                            viewportWidthPx = latestViewportW,
+                            viewportHeightPx = latestViewportH,
+                            wrapperWidthPx = wrapperW,
+                            wrapperHeightPx = latestWrapperH
+                        )
+                        liveFloatingWidthDp.floatValue = latestEffectiveWidthDp
+                        liveFloatingHeightDp.floatValue = latestEffectiveHeightDp
+                        liveFloatingOffsetX.floatValue = clamped.offsetX
+                        liveFloatingOffsetY.floatValue = clamped.offsetY
+                    }
+                }
+
+                // Shared by bottom-bar drag and corner resize: snapshot START geometry, zero the TOTAL delta.
+                val beginGesture = remember(syncStartFloatingState) {
+                    {
+                        syncStartFloatingState()
+                        gestureBase[0] = liveFloatingWidthDp.floatValue
+                        gestureBase[1] = liveFloatingHeightDp.floatValue
+                        gestureBase[2] = liveFloatingOffsetX.floatValue
+                        gestureBase[3] = liveFloatingOffsetY.floatValue
+                        gestureBase[4] = 0f
+                        gestureBase[5] = 0f
+                        isFloatingGestureActive = true
+                        currentOnGestureActive?.invoke(true)
+                    }
+                }
+                val endGesture = remember {
+                    {
+                        isFloatingGestureActive = false
+                        currentOnGestureActive?.invoke(false)
+                    }
+                }
+
+                val onBottomDragStart = remember(beginGesture) {
+                    {
+                        beginGesture()
+                        isDraggingBottomHandle = true
+                    }
+                }
+                val onBottomDragDelta = remember(density, extraChromeWidthPx) {
+                    { dxPx: Float, dyPx: Float ->
+                        gestureBase[4] += dxPx
+                        gestureBase[5] += dyPx
+                        val wrapperW = gestureBase[0] * density.density + extraChromeWidthPx
+                        val clamped = FloatingKeyboardGeometry.clampOffset(
+                            offsetX = gestureBase[2] + gestureBase[4],
+                            offsetY = gestureBase[3] + gestureBase[5],
+                            viewportWidthPx = latestViewportW,
+                            viewportHeightPx = latestViewportH,
+                            wrapperWidthPx = wrapperW,
+                            wrapperHeightPx = latestWrapperH
+                        )
+                        liveFloatingOffsetX.floatValue = clamped.offsetX
+                        liveFloatingOffsetY.floatValue = clamped.offsetY
+                    }
+                }
+                val onBottomDragFinish = remember(endGesture) {
+                    {
+                        isDraggingBottomHandle = false
+                        endGesture()
+                        currentOnUpdateOffset(
+                            liveFloatingOffsetX.floatValue,
+                            liveFloatingOffsetY.floatValue
+                        )
+                    }
+                }
+
+// D6. FIND (inside FloatingResizeCorner.entries.forEach { corner -> FloatingCornerResizeZone(...) }) the three lambdas
+//     onCornerDragStart / onCornerDragDelta / onCornerDragFinish.
+// REPLACE them with:
+                                onCornerDragStart = {
+                                    beginGesture()
+                                    activeResizeCorner = corner
+                                },
+                                onCornerDragDelta = { dxPx, dyPx ->
+                                    gestureBase[4] += dxPx
+                                    gestureBase[5] += dyPx
+                                    val resized = FloatingKeyboardGeometry.resizeFromCorner(
+                                        corner = corner,
+                                        deltaXPx = gestureBase[4],
+                                        deltaYPx = gestureBase[5],
+                                        density = density.density,
+                                        currentWidthDp = gestureBase[0],
+                                        currentHeightDp = gestureBase[1],
+                                        currentOffsetX = gestureBase[2],
+                                        currentOffsetY = gestureBase[3],
+                                        extraChromeWidthPx = extraChromeWidthPx,
+                                        extraChromeHeightPx = extraChromeHeightPx,
+                                        viewportWidthPx = latestViewportW,
+                                        viewportHeightPx = latestViewportH,
+                                        isTabletScreenWidth = latestIsTablet
+                                    )
+                                    liveFloatingWidthDp.floatValue = resized.widthDp
+                                    liveFloatingHeightDp.floatValue = resized.heightDp
+                                    liveFloatingOffsetX.floatValue = resized.offsetX
+                                    liveFloatingOffsetY.floatValue = resized.offsetY
+                                },
+                                onCornerDragFinish = {
+                                    activeResizeCorner = null
+                                    endGesture()
+                                    currentOnUpdateSize(
+                                        liveFloatingWidthDp.floatValue,
+                                        liveFloatingHeightDp.floatValue
+                                    )
+                                    currentOnUpdateOffset(
+                                        liveFloatingOffsetX.floatValue,
+                                        liveFloatingOffsetY.floatValue
+                                    )
+                                }
+
+// D7. Nothing else in the Deck changes. In particular KetomDeckSurface, FloatingBottomDragHandle,
+//     FloatingCornerResizeZone and FloatingCornerBracketsOverlay are untouched (they already take the gutter /
+//     callbacks as parameters), and Phase 2 press feedback is unaffected.
+
+
+// ───────────────────────── KetomSyncImeService.kt ─────────────────────────
+
+// S1. FIND (fields) —
+//     private val floatingTouchableBoundsPx = Rect()
+// REPLACE WITH:
+    private val floatingTouchableBoundsPx = Rect()
+    @Volatile private var floatingGestureActive = false  // true while the user drags/resizes the floating card
+
+// S2. FIND (in setContent) the existing onFloatingBoundsChangedStable and REPLACE the whole definition with
+//     (new stable callback added right below it):
+                val onFloatingBoundsChangedStable = remember {
+                    { bounds: Rect ->
+                        if (floatingTouchableBoundsPx != bounds) {
+                            floatingTouchableBoundsPx.set(bounds)
+                            // During a gesture only store the bounds; one layout pass happens on release.
+                            if (!floatingGestureActive &&
+                                currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.FLOATING &&
+                                isInputViewShown
+                            ) {
+                                window?.window?.decorView?.requestLayout()
+                            }
+                        }
+                    }
+                }
+                val onFloatingGestureActiveChangedStable = remember {
+                    { active: Boolean ->
+                        floatingGestureActive = active
+                        if (!active &&
+                            currentSettings.value.keyboardLayoutMode == KeyboardLayoutMode.FLOATING &&
+                            isInputViewShown
+                        ) {
+                            window?.window?.decorView?.requestLayout()
+                        }
+                    }
+                }
+
+// S3. FIND (the KetomKeyboardDeck call) —
+//                         onFloatingTouchableBoundsChanged = onFloatingBoundsChangedStable
+// REPLACE WITH:
+                        onFloatingTouchableBoundsChanged = onFloatingBoundsChangedStable,
+                        onFloatingGestureActiveChanged = onFloatingGestureActiveChangedStable
+
+// S4. FIND (onFinishInputView) —
+//         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+// REPLACE WITH (never leave the gesture flag stuck if the field changes mid-drag):
+        floatingGestureActive = false
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+
+// S5. FIND (onDestroy) —
+//         floatingTouchableBoundsPx.setEmpty()
+//         Firebase.auth.removeAuthStateListener(authListener)
+// REPLACE WITH:
+        floatingGestureActive = false
+        floatingTouchableBoundsPx.setEmpty()
+        Firebase.auth.removeAuthStateListener(authListener)
